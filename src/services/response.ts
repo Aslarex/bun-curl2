@@ -43,29 +43,21 @@ function getContentType(headers: [string, string][]): string {
   return '';
 }
 
-function findHttpStarts(raw: string, out: number[]) {
-  const n = raw.length;
-  for (let i = 0; i < n - 5; i++) {
-    if (
-      raw.charCodeAt(i) === 72 &&
-      raw.charCodeAt(i + 1) === 84 &&
-      raw.charCodeAt(i + 2) === 84 &&
-      raw.charCodeAt(i + 3) === 80 &&
-      raw.charCodeAt(i + 4) === 47
-    ) {
-      const prev = i - 1;
-      if (
-        prev < 0 ||
-        raw.charCodeAt(prev) === 10 ||
-        (prev > 0 &&
-          raw.charCodeAt(prev) === 13 &&
-          raw.charCodeAt(prev - 1) === 10)
-      ) {
-        out.push(i);
-      }
-    }
-  }
+/** Content types whose body is decoded as text. */
+function isTextType(contentType: string): boolean {
+  const lower = contentType.toLowerCase();
+  return (
+    lower.startsWith('text/') ||
+    lower.includes('json') ||
+    lower.includes('xml') ||
+    lower.includes('javascript')
+  );
 }
+
+const STATUS_LINE = /^HTTP\/\d(?:\.\d)? \d{3}/;
+
+const isStatusLine = (raw: string, at: number) =>
+  raw.startsWith('HTTP/', at) && STATUS_LINE.test(raw.substring(at, at + 12));
 
 export class ResponseWrapper<T, U extends boolean> implements ResponseInit<
   T,
@@ -86,6 +78,8 @@ export class ResponseWrapper<T, U extends boolean> implements ResponseInit<
     private _requestUrl?: string,
     private _init?: GlobalInit,
     private _rerunFn?: RerunFn<T, U>,
+    /** How `text()` maps back to the bytes of the body. */
+    private _encoding: 'binary' | 'utf-8' = 'binary',
   ) {}
 
   private _text?: string;
@@ -134,7 +128,11 @@ export class ResponseWrapper<T, U extends boolean> implements ResponseInit<
     if (this.options.stream)
       throw new Error('Response is a stream. Consume it directly.');
     if (this._ab) return this._ab;
-    this._ab = Buffer.from(this.text(), 'binary').buffer;
+    const bytes = Buffer.from(this.text(), this._encoding);
+    this._ab = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength,
+    ) as ArrayBuffer;
     return this._ab;
   }
 
@@ -142,63 +140,103 @@ export class ResponseWrapper<T, U extends boolean> implements ResponseInit<
     if (this.options.stream)
       throw new Error('Response is a stream. Consume it directly.');
     if (this._blob) return this._blob;
-    this._blob = new Blob([Buffer.from(this.text(), 'binary')]);
+    this._blob = new Blob([Buffer.from(this.text(), this._encoding)]);
     return this._blob;
   }
 }
 
+/**
+ * Splits the output of `curl -i` into its responses: the redirects that
+ * were followed, then the final one with its body.
+ *
+ * A response only continues into another one where cURL prints one, never
+ * because of what the body contains.
+ */
 export function processResponses(
   url: string,
   raw: string,
   startTime: number,
   parseJSON: boolean,
   cached: boolean,
+  follow = true,
+  // Whether the answer of a proxy to CONNECT can be part of the output.
+  connectHeaders = true,
 ): BaseResponseInit[] {
   const entries: BaseResponseInit[] = [];
-  const rawLen = raw.length;
-  const starts: number[] = [];
-  findHttpStarts(raw, starts);
-  if (starts.length === 0) return entries;
-  starts.push(rawLen);
+  let pos = 0;
+  // A proxy answers CONNECT before the first response of a connection.
+  let connectPossible = connectHeaders;
 
-  for (let i = 0; i < starts.length - 1; i++) {
-    const part = raw.substring(starts[i], starts[i + 1]).replace(/^\r?\n/, '');
-    const rnrn = part.indexOf('\r\n\r\n');
-    const nn = part.indexOf('\n\n');
-    const hdrEnd = rnrn > -1 ? rnrn : nn > -1 ? nn : part.length;
-    const sepLen = rnrn > -1 ? 4 : nn > -1 ? 2 : 0;
-    const statusLineEnd = part.indexOf('\r\n', 0);
-    const statusLine =
-      statusLineEnd > -1
-        ? part.substring(0, statusLineEnd)
-        : part.substring(0, hdrEnd);
-    const status = parseInt(statusLine.split(' ')[1], 10) || 500;
-    const headers: [string, string][] = [];
-    let cursor = statusLineEnd > -1 ? statusLineEnd + 2 : statusLine.length;
-
-    while (cursor < hdrEnd) {
-      const nextEnd = part.indexOf('\r\n', cursor);
-      const endPos = nextEnd > -1 && nextEnd <= hdrEnd ? nextEnd : hdrEnd;
-      const colon = part.indexOf(':', cursor);
-      if (colon > cursor && colon < endPos) {
-        headers.push([
-          part.substring(cursor, colon),
-          part.substring(colon + 1, endPos).trimStart(),
-        ]);
-      }
-      cursor = endPos + 2;
+  while (isStatusLine(raw, pos)) {
+    const rnrn = raw.indexOf('\r\n\r\n', pos);
+    const nn = raw.indexOf('\n\n', pos);
+    let hdrEnd = raw.length;
+    let sepLen = 0;
+    if (rnrn > -1 && (nn === -1 || rnrn < nn)) {
+      hdrEnd = rnrn;
+      sepLen = 4;
+    } else if (nn > -1) {
+      hdrEnd = nn;
+      sepLen = 2;
     }
 
-    const body = sepLen ? part.substring(hdrEnd + sepLen).trim() : '';
+    const lines = raw.substring(pos, hdrEnd).split(/\r?\n/);
+    const status = parseInt(lines[0].split(' ')[1], 10) || 500;
+    const headers: [string, string][] = [];
+    let location = false;
+    let contentType = '';
+
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
+      const colon = line.indexOf(':');
+      if (colon < 1) continue;
+      const name = line.substring(0, colon);
+      const value = line.substring(colon + 1).trimStart();
+      headers.push([name, value]);
+      const lower = name.toLowerCase();
+      if (lower === 'location') location = true;
+      else if (lower === 'content-type' && !contentType) contentType = value;
+    }
+
+    const next = hdrEnd + sepLen;
+    const more = sepLen > 0 && isStatusLine(raw, next);
+    const informational = status >= 100 && status < 200;
+    const redirect =
+      follow && location && more && status >= 300 && status < 400;
+    const connect = connectPossible && more && status >= 200 && status < 300;
+
+    if (more && (informational || redirect || connect)) {
+      // Only followed redirects are reported.
+      if (redirect) {
+        entries.push({
+          url,
+          body: '',
+          headers,
+          status,
+          requestStartTime: startTime,
+          parseJSON,
+          cached,
+        });
+        connectPossible = connectHeaders;
+      } else if (connect) {
+        connectPossible = false;
+      }
+      pos = next;
+      continue;
+    }
+
+    // Text is trimmed, anything else is kept byte for byte.
+    const body = raw.substring(next);
     entries.push({
       url,
-      body,
+      body: isTextType(contentType) ? body.trim() : body,
       headers,
       status,
       requestStartTime: startTime,
       parseJSON,
       cached,
     });
+    break;
   }
 
   return entries;
@@ -215,7 +253,7 @@ export function buildResponse<T, U extends boolean>(
     const limit = cfg.maxBodySize * 1024 * 1024;
     if (entry.body.length > limit) {
       const err = new Error(
-        `[BunCurl2] - Maximum body size exceeded (${(entry.body.length / limit).toFixed(2)} MiB)`,
+        `[BunCurl2] - Maximum body size exceeded (${(entry.body.length / 1048576).toFixed(2)} MiB)`,
       );
       Object.defineProperty(err, 'code', { value: 'ERR_BODY_SIZE_EXCEEDED' });
       throw err;
@@ -223,13 +261,7 @@ export function buildResponse<T, U extends boolean>(
   }
 
   const hdrPairs = normalizeHeaders(entry.headers);
-  const ct = getContentType(hdrPairs);
-  const lower = ct.toLowerCase();
-  const isText =
-    lower.startsWith('text/') ||
-    lower.includes('json') ||
-    lower.includes('xml') ||
-    lower.includes('javascript');
+  const isText = isTextType(getContentType(hdrPairs));
 
   let data: T;
 
@@ -269,6 +301,7 @@ export function buildResponse<T, U extends boolean>(
     requestUrl,
     cfg,
     rerunFn,
+    isText ? 'utf-8' : 'binary',
   );
 }
 
@@ -281,11 +314,22 @@ export function processAndBuild<T, U extends boolean = false>(
   opts: RequestInit<T, U>,
   cfg: GlobalInit,
   rerunFn?: RerunFn<T, U>,
+  connectHeaders = true,
 ): ResponseInit<T, U> {
-  const entries = processResponses(url, raw, startTime, parseJSON, cached);
-  if (entries.length > 1) {
-    const h0 = getHeader(normalizeHeaders(entries[0].headers), 'location');
-    if (!h0) entries.shift();
+  const entries = processResponses(
+    url,
+    raw,
+    startTime,
+    parseJSON,
+    cached,
+    !!(opts.follow ?? true),
+    connectHeaders,
+  );
+  if (entries.length === 0) {
+    throw Object.assign(
+      new Error('[BunCurl2] - cURL returned no HTTP response'),
+      { code: 'ERR_INVALID_RESPONSE' },
+    );
   }
 
   if (cfg.redirectsAsUrls === true) {

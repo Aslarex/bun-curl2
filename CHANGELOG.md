@@ -2,6 +2,42 @@
 
 > **Note:** Dates are formatted as `yyyy-mm-dd`.
 
+## [0.0.39] - 2026-12-10
+
+Nothing changes unless one of the new options is set.
+
+- **New:** `GlobalInit.libcurl` runs requests through a libcurl shared library inside the Bun process, which keeps connections open between requests. Opt-in, falls back to the cURL binary if the library cannot be loaded. Connections and TLS sessions are never shared between different proxies or proxy credentials.
+- **New:** `GlobalInit.reuse` for connection reuse with the cURL binary. Requests to the same origin that are issued together run in one cURL process and share its connections, and TLS sessions are resumed between requests. Disabled by default.
+- **New:** `RequestInit.impersonate` and `RequestInit.dns.doh`, passed as `--impersonate` and `--doh-url`. A request with an impersonation target does not get the default `Bun/x.y.z` user agent.
+- **New:** `RequestInit.http: '3-only'` forces HTTP/3 (`--http3-only`).
+- **New:** `RequestInit.env` sets the environment of the cURL process.
+- **Change:** Request headers are sent in the order they are given. `User-Agent` and `Cookie` are passed as regular headers and keep their position.
+- **Change:** A POST with a body that is redirected with 301, 302 or 303 continues as GET, like in a browser. The method used to be forced on every redirect.
+- **Change:** `client.stream()` uses the options of its client (`executablePath`, `defaultAgent`, `tcp`, `transformRequest`, ...). They used to be ignored.
+- **Change:** A stream that cURL gives up on (timeout, connection lost) ends with an `ERR_CURL_FAILED` error instead of ending early without one. `maxTime` still defaults to 10 seconds for streams.
+- **Change:** `transformRequest` can change every request option. Only the returned `url` used to be applied.
+- **Change:** Only text responses are trimmed. Any other body is returned byte for byte.
+
+Fixes:
+
+- Request bodies: binary data is no longer corrupted, a NUL byte no longer throws, and bodies over 128 KB no longer fail with `E2BIG`. Binary bodies and text bodies over 8 KB are passed to cURL through stdin.
+- A typed array view (`subarray`, a `Buffer`) sent its whole underlying buffer.
+- A line starting with `HTTP/` inside a response body was parsed as the start of another response.
+- `arrayBuffer()` and `blob()` returned wrong bytes for text responses.
+- Braces in a URL were expanded into several requests, and IPv6 literal URLs were rejected.
+- `--keepalive-cnt` was passed to cURL versions older than 8.9.0, which made every HTTP/1.1 request fail there.
+- Importing the package failed without `curl` in `PATH`. Features are now detected for the binary that is used, on its first request.
+- Streams: a failed request reports cURL's error and exit code, a request can be aborted before its headers arrive, and a redirect that is not followed no longer hangs. Responses through an HTTP proxy are parsed correctly (`--suppress-connect-headers`).
+- `cache: true` never stored a response.
+- Requests with different `ArrayBuffer`, `Blob`, `URLSearchParams` or file bodies shared one cache entry.
+- A full local cache dropped its newest entry instead of its oldest.
+- DNS cache: entries expired after 30 milliseconds instead of 30 seconds, and hosts with a non-default port were never cached. `localhost` is left to cURL.
+- A request through a proxy that resolves names itself (`http`, `https`, `socks4a`, `socks5h`) no longer looks up the target host locally.
+- Proxy strings: passwords containing `@`, `:`, `/`, `?` or `#`, users without a password and IPv6 hosts are accepted.
+- `maxBodySize` lets cURL refuse a response that announces a larger body before downloading it, and its error message shows the size.
+- The options object passed to `fetch()` is no longer modified.
+- `prettier` is no longer installed with the package.
+
 ## [0.0.37] - 2025-07-16
 
 - **New:** Streaming response is now supported, either  use `RequestInit.stream` option or `BunCurl2.stream` method.

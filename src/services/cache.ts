@@ -27,9 +27,14 @@ export default class TTLCache<T = any> {
    * Stores a value with the given TTL (in milliseconds).
    */
   set(key: string, value: T, ttlMs: number): void {
-    if (this.options?.maxItems && this.data.size >= this.options.maxItems) {
-      const oldestKey = [...this.data.keys()].pop();
-      oldestKey && this.data.delete(oldestKey);
+    if (
+      this.options?.maxItems &&
+      !this.data.has(key) &&
+      this.data.size >= this.options.maxItems
+    ) {
+      // A Map iterates in insertion order, so the first key is the oldest.
+      const oldestKey = this.data.keys().next().value;
+      if (oldestKey !== undefined) this.data.delete(oldestKey);
     }
     const expiresAt = Date.now() + ttlMs;
     this.data.set(key, { value, expiresAt });

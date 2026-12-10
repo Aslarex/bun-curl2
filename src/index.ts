@@ -11,6 +11,8 @@ import type {
   ResponseInit,
   CacheType,
   GlobalInit,
+  ReuseOptions,
+  LibcurlOptions,
   BaseResponseInit,
   RedisServer,
   BaseRequestInit,
@@ -23,6 +25,7 @@ import TTLCache from './services/cache';
 import { ResponseWrapper } from './services/response';
 import { DNS_CACHE as DNSCache, TLS } from './models/constants';
 import { compareVersions } from './models/utils';
+import { closeLibcurl } from './services/libcurl';
 import { RedisOptions } from 'bun';
 
 export type {
@@ -31,6 +34,8 @@ export type {
   BaseResponseInit,
   CacheType,
   GlobalInit,
+  ReuseOptions,
+  LibcurlOptions,
   ResponseInit,
   RedisServer,
   BaseRequestInit,
@@ -160,6 +165,7 @@ export class BunCurl2<U extends boolean = false> {
    */
   async destroy() {
     DNSCache.end();
+    await closeLibcurl();
     if (!this.cache?.server) return;
     const server = this.cache.server;
     if (server instanceof TTLCache) {
@@ -303,7 +309,13 @@ export class BunCurl2<U extends boolean = false> {
       'stream'
     >,
   ): Promise<ResponseInit<ReadableStream<Uint8Array<ArrayBufferLike>>, true>> {
-    return HTTPRequest(url, { ...options, stream: true });
+    return HTTPRequest(url, { ...options, stream: true }, {
+      ...this.args,
+      cache: this.cache,
+    } as GlobalInit & {
+      redirectsAsUrls?: false;
+      cache?: CacheInstance;
+    });
   }
 }
 

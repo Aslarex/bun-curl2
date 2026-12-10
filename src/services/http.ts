@@ -11,6 +11,10 @@ import TTLCache from './cache';
 import Headers from '../models/headers';
 import { RedisClient } from 'bun';
 import { md5 } from '../models/utils';
+import { CURL, curlSupport } from '../models/constants';
+import { CurlExit, abortError, drainStderrStream, runSingle } from './exec';
+import { enqueue, resolveReuse } from './reuse';
+import { libcurlBackend, resolveLibcurl } from './libcurl';
 
 let concurrentRequests = 0;
 
@@ -32,6 +36,28 @@ const concurrentError = <T, U extends boolean>(
     { code: 'ERR_CONCURRENT_REQUESTS_REACHED', options: { ...options, url } },
   );
 
+// cURL's exit code for a response larger than `--max-filesize`.
+const CURLE_FILESIZE_EXCEEDED = 63;
+
+/** The error a request rejects with when cURL fails. */
+function curlError<T, U extends boolean>(
+  err: CurlExit,
+  options: RequestInit<T, U>,
+  url: string,
+) {
+  if (err.exitCode === CURLE_FILESIZE_EXCEEDED) {
+    return Object.assign(new Error('[BunCurl2] - Maximum body size exceeded'), {
+      code: 'ERR_BODY_SIZE_EXCEEDED',
+      exitCode: err.exitCode,
+    });
+  }
+  return Object.assign(new Error(`[BunCurl2] - ${err.message}`), {
+    code: 'ERR_CURL_FAILED',
+    exitCode: err.exitCode,
+    options: { ...options, url },
+  });
+}
+
 function findCRLFCRLF(buf: Uint8Array, len: number, start: number): number {
   for (let i = start; i < len - 3; i++) {
     if (
@@ -49,6 +75,7 @@ function findCRLFCRLF(buf: Uint8Array, len: number, start: number): number {
 async function parseReader(
   stream: ReadableStream<Uint8Array>,
   originalUrl: string,
+  follow: boolean,
 ): Promise<{
   status: number;
   headers: [string, string][];
@@ -116,7 +143,8 @@ async function parseReader(
       }
     }
 
-    if (status >= 300 && status < 400 && locationHeader) {
+    // Without `follow` a redirect is the final response.
+    if (follow && status >= 300 && status < 400 && locationHeader) {
       try {
         currentUrl = new URL(locationHeader, currentUrl).toString();
       } catch {
@@ -131,42 +159,6 @@ async function parseReader(
 
     return { status, headers, reader, leftover, redirects };
   }
-}
-
-async function drainStderrStream(
-  stderr?: ReadableStream<Uint8Array> | null,
-): Promise<string> {
-  if (!stderr) return '';
-  const r = stderr.getReader();
-  const cap = 65536;
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  try {
-    for (;;) {
-      const { done, value } = await r.read();
-      if (done) break;
-      if (value && value.length) {
-        chunks.push(value);
-        total += value.length;
-        while (total > cap) {
-          const first = chunks.shift()!;
-          total -= first.length;
-        }
-      }
-    }
-  } finally {
-    r.releaseLock();
-  }
-
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
-  }
-
-  return UTF8_DECODER.decode(out);
 }
 
 export default async function Http<T = any, U extends boolean = false>(
@@ -186,6 +178,9 @@ export default async function Http<T = any, U extends boolean = false>(
   options: RequestInit<T, U> & { stream?: boolean } = {},
   init: GlobalInit & { redirectsAsUrls?: U; cache?: CacheInstance } = {},
 ): Promise<ResponseInit<any, U>> {
+  // Defaults are filled in on copies, the caller's objects stay as they are.
+  options = { ...options };
+  init = { ...init };
   prepareOptions(options, init);
 
   const rerunFn = <X, Y extends boolean>(
@@ -232,42 +227,78 @@ export default async function Http<T = any, U extends boolean = false>(
   }
 
   concurrentRequests++;
-  let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
 
   try {
     const tsStart = performance.now();
+    const stream = options.stream;
     const build = await BuildCommand<T, U>(uriObj, options, init);
-    proc = Bun.spawn(build.cmd, { stdout: 'pipe', stderr: 'pipe' });
     url = build.url.toString();
+    options = build.options;
 
-    if (options.stream) {
+    if (stream) {
+      const proc = Bun.spawn(build.cmd, {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: options.env,
+        ...(build.body && { stdin: build.body }),
+      });
       if (!proc.stdout) throw new Error('[BunCurl2] - Missing stdout');
 
       const stderrPromise = drainStderrStream(proc.stderr);
+      const signal = options.signal;
 
-      let { status, headers, reader, leftover, redirects } = await parseReader(
-        proc.stdout,
-        url,
-      );
-
+      let aborted = false;
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       const abort = () => {
+        aborted = true;
         try {
-          reader.cancel();
+          reader?.cancel();
         } catch {}
         try {
           proc.kill();
         } catch {}
       };
+      const detach = () => signal?.removeEventListener('abort', abort);
 
-      if (options.signal) {
-        if (options.signal.aborted) {
-          abort();
-        } else {
-          const signal = options.signal;
-          const handler = () => abort();
-          signal.addEventListener('abort', handler, { once: true });
+      // Listens from the start, so a request can be aborted while it is
+      // still waiting for the response headers.
+      if (signal?.aborted) abort();
+      else signal?.addEventListener('abort', abort, { once: true });
+
+      // Why cURL stopped, or null if it completed the transfer.
+      const failure = async () => {
+        await proc.exited;
+        const stderr = await stderrPromise;
+        if (proc.exitCode === 0) return null;
+        return curlError(
+          new CurlExit(
+            stderr.trim().replace(/curl:\s*\(\d+\)\s*/, ''),
+            proc.exitCode,
+          ),
+          options,
+          url,
+        );
+      };
+
+      let head: Awaited<ReturnType<typeof parseReader>>;
+      try {
+        head = await parseReader(proc.stdout, url, !!options.follow);
+      } catch (err) {
+        detach();
+        try {
+          proc.kill();
+        } catch {}
+        if (aborted) {
+          await proc.exited;
+          throw abortError();
         }
+        throw (await failure()) ?? err;
       }
+
+      const { status, headers, redirects } = head;
+      let leftover = head.leftover;
+      reader = head.reader;
+      const body = head.reader;
 
       const underlying: UnderlyingDefaultSource<Uint8Array> = {
         pull: async (controller) => {
@@ -277,14 +308,18 @@ export default async function Http<T = any, U extends boolean = false>(
             return;
           }
 
-          const { done, value } = await reader.read();
+          const { done, value } = await body.read();
           if (done) {
-            controller.close();
+            detach();
             try {
-              reader.releaseLock();
+              body.releaseLock();
             } catch {}
+            // A transfer that cURL gave up on is an error, not a short body.
+            const err = aborted ? null : await failure();
             await proc.exited;
             await stderrPromise;
+            if (err) controller.error(err);
+            else controller.close();
             return;
           }
 
@@ -292,6 +327,7 @@ export default async function Http<T = any, U extends boolean = false>(
         },
         cancel: async () => {
           abort();
+          detach();
           await proc.exited;
           await stderrPromise;
         },
@@ -320,53 +356,27 @@ export default async function Http<T = any, U extends boolean = false>(
         rerunFn as any,
       ) as ResponseInit<ReadableStream<Uint8Array>, U>;
     } else {
-      const stdoutPromise = (async () => {
-        if (!proc.stdout) throw new Error('[BunCurl2] - Missing stdout');
-        const buf = await new Response(proc.stdout).arrayBuffer();
-        return Buffer.from(buf).toString('binary');
-      })();
-
-      const stderrPromise = drainStderrStream(proc.stderr);
-
-      let abortHandler: (() => void) | undefined;
-
-      const abortPromise = new Promise<never>((_, reject) => {
-        if (!options.signal) return;
-        const signal = options.signal;
-        abortHandler = () => {
-          proc.kill();
-          reject(new DOMException('The operation was aborted.', 'AbortError'));
-        };
-        if (signal.aborted) {
-          abortHandler();
-        } else {
-          signal.addEventListener('abort', abortHandler, { once: true });
-        }
-      });
+      const supports = await curlSupport(build.cmd[0]);
+      const reuse = resolveReuse(init, supports);
+      const libcurl = resolveLibcurl(init);
+      const backend = libcurl ? await libcurlBackend(libcurl) : null;
 
       let stdout: string;
       try {
-        stdout = await Promise.race([stdoutPromise, abortPromise]);
+        stdout = backend
+          ? await backend.request(build.cmd, options.signal, build.body)
+          : // A body on stdin cannot be shared with the rest of a batch.
+            reuse?.batch && !build.body
+            ? await enqueue(reuse, build, options)
+            : await runSingle(
+                build.cmd,
+                options.env,
+                options.signal,
+                build.body,
+              );
       } catch (err) {
-        await proc.exited;
-        await stderrPromise;
+        if (err instanceof CurlExit) throw curlError(err, options, url);
         throw err;
-      } finally {
-        if (abortHandler && options.signal) {
-          options.signal.removeEventListener('abort', abortHandler);
-        }
-      }
-
-      await proc.exited;
-
-      if (proc.exitCode !== 0) {
-        const stderrData = await stderrPromise;
-        const msg = stderrData.trim().replace(/curl:\s*\(\d+\)\s*/, '');
-        throw Object.assign(new Error(`[BunCurl2] - ${msg}`), {
-          code: 'ERR_CURL_FAILED',
-          exitCode: proc.exitCode,
-          options: { ...options, url },
-        });
       }
 
       const resp = processAndBuild<T, U>(
@@ -378,12 +388,16 @@ export default async function Http<T = any, U extends boolean = false>(
         options,
         init,
         rerunFn as any,
+        !build.cmd.includes(CURL.SUPPRESS_CONNECT_HEADERS),
       );
 
-      if (cacheKey && cacheServer && typeof options.cache === 'object') {
+      if (cacheKey && cacheServer) {
+        // `cache: true` stores with the defaults.
+        const cache = typeof options.cache === 'object' ? options.cache : {};
+
         if (
-          typeof options.cache.validate === 'function' &&
-          !(await options.cache.validate(resp))
+          typeof cache.validate === 'function' &&
+          !(await cache.validate(resp))
         ) {
           return options.transformResponse
             ? options.transformResponse(resp)
@@ -391,8 +405,8 @@ export default async function Http<T = any, U extends boolean = false>(
         }
 
         const expireMs =
-          (typeof options.cache.expire === 'number'
-            ? options.cache.expire
+          (typeof cache.expire === 'number'
+            ? cache.expire
             : init.cache!.defaultExpiration!) * 1e3;
 
         if (cacheServer instanceof TTLCache) {
@@ -445,12 +459,12 @@ function prepareOptions<T, U extends boolean>(
     init.cache.defaultExpiration = init.cache.defaultExpiration ?? 5;
 }
 
-function generateCacheKey<T, U extends boolean>(
+async function generateCacheKey<T, U extends boolean>(
   url: string,
   options: RequestInit<T, U>,
-): string {
+): Promise<string> {
   const fields: CacheKeys[] = ['url', 'headers', 'body', 'proxy', 'method'];
-  const keys =
+  const keys: CacheKeys[] =
     !options.cache ||
     typeof options.cache === 'boolean' ||
     !('keys' in options.cache) ||
@@ -458,11 +472,46 @@ function generateCacheKey<T, U extends boolean>(
       ? fields
       : (options.cache as any).keys;
 
-  const serialized = keys.map((key: CacheKeys) =>
-    serializeField(key, options, url),
+  const serialized = await Promise.all(
+    keys.map((key) =>
+      key === 'body'
+        ? serializeBody(options.body)
+        : serializeField(key, options, url),
+    ),
   );
 
   return md5(`BunCurl2|${serialized.join('|')}`);
+}
+
+const digest = (bytes: ArrayBuffer | ArrayBufferView) =>
+  new Bun.CryptoHasher('md5').update(bytes as Uint8Array).digest('hex');
+
+// Bodies that JSON cannot represent are identified by their content.
+async function serializeBody(body: unknown): Promise<string> {
+  if (body instanceof URLSearchParams) return body.toString();
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    return `bytes:${digest(body)}`;
+  }
+  if (body instanceof Blob) {
+    return `blob:${body.type}:${digest(await body.arrayBuffer())}`;
+  }
+  if (body instanceof FormData) {
+    const parts: string[] = [];
+    for (const [name, value] of body.entries() as unknown as [string, any][]) {
+      parts.push(
+        value instanceof Blob
+          ? `${name}=${(value as File).name ?? ''}:${await serializeBody(value)}`
+          : `${name}=${String(value)}`,
+      );
+    }
+    return `form:${JSON.stringify(parts)}`;
+  }
+  // Cannot be read without consuming it, so it never matches an entry.
+  if (body instanceof ReadableStream) return `stream:${crypto.randomUUID()}`;
+
+  return typeof body === 'object' && body !== null
+    ? JSON.stringify(body)
+    : String(body);
 }
 
 function serializeField<T, U extends boolean>(

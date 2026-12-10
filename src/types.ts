@@ -101,6 +101,9 @@ type GlobalInit = {
   /**
    * Transforms the outgoing request options before the request is sent.
    *
+   * The returned options are used for the request. A returned `url` replaces
+   * its URL.
+   *
    * @param args - The initial RequestInit object.
    * @returns A transformed RequestInit object.
    */
@@ -121,6 +124,9 @@ type GlobalInit = {
 
   /**
    * Maximum allowed size of the response body in megabytes.
+   *
+   * A response that announces a larger body is refused before it is
+   * downloaded. Not applied to streamed requests.
    */
   maxBodySize?: number;
 
@@ -173,7 +179,140 @@ type GlobalInit = {
    * Set the executable path of **cURL**
    */
   executablePath?: string;
+
+  /**
+   * @description
+   * Reuse connections between requests.
+   *
+   * Every request runs in its own **cURL** process, and a connection cannot
+   * outlive the process that opened it. With this option:
+   *
+   * - Requests to the same origin that are issued together (for example
+   *   through `Promise.all`) run in one **cURL** process and share its
+   *   connections: multiplexed over HTTP/2 and HTTP/3, kept alive over
+   *   HTTP/1.1 (see `maxParallel`).
+   * - TLS sessions are cached, so requests issued one after another resume
+   *   the session instead of doing a full handshake. They still open a new
+   *   connection each.
+   *
+   * Streamed requests are never batched, and neither are requests with a
+   * binary body or a text body over 8 KB, which **cURL** reads from stdin.
+   *
+   * @default false
+   * @requires cURL >= 7.75.0
+   */
+  reuse?: boolean | ReuseOptions;
+
+  /**
+   * @description
+   * Path of a **libcurl** shared library, or an object with more options.
+   *
+   * Requests then run through libcurl inside the Bun process instead of
+   * spawning the **cURL** binary, and keep their connections open between
+   * requests, including requests issued one after another.
+   *
+   * The library decides the TLS and HTTP fingerprint, so use the one that
+   * belongs to your **cURL** binary. If it cannot be loaded, a warning is
+   * printed and the binary is used.
+   *
+   * Streamed requests always use the binary. `RequestInit.env`,
+   * `executablePath` and `reuse` do not apply to requests sent this way.
+   *
+   * Connections and TLS sessions are never shared between different
+   * proxies or proxy credentials. Unless the library can key them by proxy
+   * credentials, a proxied request opens its own connection.
+   *
+   * Not supported on Apple Silicon.
+   *
+   * @default undefined
+   * @requires libcurl >= 7.73.0
+   */
+  libcurl?: string | LibcurlOptions;
 };
+
+interface LibcurlOptions {
+  /**
+   * Path of the **libcurl** shared library.
+   */
+  path: string;
+
+  /**
+   * Default for `RequestInit.impersonate`.
+   */
+  impersonate?: string;
+
+  /**
+   * Default for `RequestInit.dns.doh`.
+   */
+  doh?: string;
+
+  /**
+   * Resume TLS sessions when a new connection to a known host is opened,
+   * like a browser on a return visit. A resumed handshake carries the
+   * `pre_shared_key` extension, which a first handshake does not.
+   *
+   * Set to `false` to make every handshake look like a first one.
+   *
+   * @default true
+   */
+  tlsSessions?: boolean;
+
+  /**
+   * Maximum amount of requests sent over one HTTP/2 or HTTP/3 connection at
+   * once. Further requests to that host open more connections.
+   *
+   * A lower value makes large bursts to one host faster, at the cost of
+   * more connections. Browsers use a single connection per host.
+   *
+   * libcurl may also announce this value in its HTTP/2 SETTINGS frame, which
+   * changes the HTTP/2 fingerprint.
+   *
+   * @default 100
+   */
+  maxStreams?: number;
+}
+
+interface ReuseOptions {
+  /**
+   * Time in milliseconds to wait for more requests to the same origin
+   * before the batch is sent.
+   *
+   * With `0`, a batch holds the requests issued in the same turn of the
+   * event loop, and no delay is added.
+   *
+   * @default 0
+   */
+  window?: number;
+
+  /**
+   * Maximum amount of requests handed to one **cURL** process (up to 300).
+   *
+   * @default 50
+   */
+  maxBatch?: number;
+
+  /**
+   * Maximum amount of requests of a batch that are in flight at once.
+   *
+   * HTTP/1.1 connections carry one request at a time, so they are only
+   * reused when this is lower than the batch size: the remaining requests
+   * then wait for a connection to become free.
+   *
+   * @default `maxBatch`
+   */
+  maxParallel?: number;
+
+  /**
+   * Cache TLS sessions in a file and resume them in later requests.
+   *
+   * By default the file is private to the current process and removed on
+   * exit. Pass a path to keep the sessions between runs.
+   *
+   * @default true
+   * @requires cURL >= 8.12.0 built with `SSLS-EXPORT`
+   */
+  tlsSessions?: boolean | string;
+}
 
 /**
  * Represents the connection settings for HTTP/TLS and proxy configurations.
@@ -181,6 +320,10 @@ type GlobalInit = {
 interface Connection {
   /**
    * Proxy server URL to route the request through.
+   *
+   * Accepts `host:port`, `host:port:user:pass` and
+   * `[protocol://][user[:pass]@]host:port`. The protocol defaults to `http`.
+   * The host may be an IPv6 address in brackets.
    */
   proxy?: string;
 
@@ -210,25 +353,29 @@ interface Connection {
 
   /**
    * HTTP-specific connection settings.
+   *
+   * Pass '3-only' to enforce using HTTP/3 and fail if it's not supported by the server.
    */
-  http?: {
-    /**
-     * HTTP protocol version.
-     */
-    version?: 3.0 | 2.0 | 1.1;
-    /**
-     * The keep-alive setting for the connection (HTTP/1.1).
-     *
-     * When set to a number, it represents the time in seconds to keep the connection alive.
-     *
-     * When set to a boolean, it indicates whether to enable (true) or disable (false) the keep-alive feature.
-     */
-    keepAlive?: number | boolean;
-    /**
-     * Number of probes to check if the connection is still alive.
-     */
-    keepAliveProbes?: number;
-  };
+  http?:
+    | {
+        /**
+         * HTTP protocol version.
+         */
+        version?: 3.0 | 2.0 | 1.1;
+        /**
+         * The keep-alive setting for the connection (HTTP/1.1).
+         *
+         * When set to a number, it represents the time in seconds to keep the connection alive.
+         *
+         * When set to a boolean, it indicates whether to enable (true) or disable (false) the keep-alive feature.
+         */
+        keepAlive?: number | boolean;
+        /**
+         * Number of probes to check if the connection is still alive.
+         */
+        keepAliveProbes?: number;
+      }
+    | '3-only';
 
   /**
    * Connection timeout duration in seconds.
@@ -244,6 +391,16 @@ interface Connection {
    * Specify a network interface which curl should use
    */
   interface?: string;
+
+  /**
+   * Browser to impersonate, passed as `--impersonate` (for example `chrome`).
+   *
+   * The default `Bun/x.y.z` user agent is not added to such a request. Set
+   * `defaultAgent` or a `User-Agent` header if the build does not send one.
+   *
+   * @requires a cURL build with impersonation support
+   */
+  impersonate?: string;
 }
 
 export type CacheKeys = 'url' | 'body' | 'headers' | 'proxy' | 'method';
@@ -290,6 +447,8 @@ interface ExtraOptions<T, U extends boolean> {
 
   /**
    * Configures caching for the request.
+   *
+   * `true` caches the response with the default expiration.
    */
   cache?:
     | boolean
@@ -342,7 +501,7 @@ interface ExtraOptions<T, U extends boolean> {
      *
      * Provide `false` if you want to disable DNS caching for following hostname.
      *
-     * If the value is `true`, cache will last for 300 seconds.
+     * If the value is `true`, cache will last for 30 seconds.
      * @default true
      */
     cache?: number | boolean;
@@ -352,6 +511,14 @@ interface ExtraOptions<T, U extends boolean> {
      * @format `ip`
      */
     resolve?: string;
+    /**
+     * @description
+     * URL of a DNS-over-HTTPS resolver, passed as `--doh-url`.
+     *
+     * Only used for hosts that are not already resolved through `cache`
+     * or `resolve`.
+     */
+    doh?: string;
   };
 
   /**
@@ -361,6 +528,13 @@ interface ExtraOptions<T, U extends boolean> {
    * @default false
    */
   sortHeaders?: boolean;
+}
+
+/**
+ * Bun-specific options.
+ */
+interface BunSpecifics {
+  env?: Record<string, string | undefined>;
 }
 
 type BodyInit =
@@ -382,7 +556,10 @@ interface BaseRequestInit {
   body?: BodyInit;
 
   /**
-   * The request headers.
+   * The request headers. They are sent in the order they are given.
+   *
+   * A header with an empty value is not sent: **cURL** reads it as removing
+   * the header.
    */
   headers?:
     | Record<string, string | number>
@@ -419,7 +596,7 @@ interface BaseRequestInit {
  * @template T - The type associated with the request body.
  */
 interface RequestInit<T = any, U extends boolean = false>
-  extends BaseRequestInit, ExtraOptions<T, U>, Connection {}
+  extends BaseRequestInit, ExtraOptions<T, U>, Connection, BunSpecifics {}
 
 /**
  * Represents an HTTP response with additional metadata.
@@ -561,6 +738,8 @@ export type {
   CacheType,
   CacheInstance,
   GlobalInit,
+  ReuseOptions,
+  LibcurlOptions,
   BaseResponseInit,
   RedisServer,
   BaseRequestInit,
