@@ -558,6 +558,9 @@ interface BaseRequestInit {
   /**
    * The request headers. They are sent in the order they are given.
    *
+   * Cookies are sent like a browser sends them: over HTTP/2 every cookie is
+   * its own `Cookie` field, otherwise they are joined into one header.
+   *
    * A header with an empty value is not sent: **cURL** reads it as removing
    * the header.
    */

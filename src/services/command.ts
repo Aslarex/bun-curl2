@@ -402,6 +402,9 @@ export default async function BuildCommand<T, U extends boolean>(
   const out: [string, string][] = [];
   let uaIdx = -1;
   let cookieIdx = -1;
+  // Cookies are sent like a browser sends them: one field per cookie over
+  // HTTP/2, a single header otherwise.
+  const splitCookies = version === HTTP.Version20;
   let hasCt = false;
 
   for (let i = 0; i < ordered.length; i++) {
@@ -415,8 +418,17 @@ export default async function BuildCommand<T, U extends boolean>(
       continue;
     }
 
+    if (lower === 'cookie' && splitCookies) {
+      const pairs = v.split(';');
+      for (let j = 0; j < pairs.length; j++) {
+        const pair = pairs[j].trim();
+        if (pair) out.push([k, pair]);
+      }
+      continue;
+    }
+
     if (lower === 'cookie') {
-      // Single header (RFC 6265 §5.4), values joined at its first position.
+      // One header (RFC 6265 §5.4), values joined at its first position.
       if (cookieIdx === -1) cookieIdx = out.push([k, v]) - 1;
       else {
         const prev = out[cookieIdx][1];

@@ -417,6 +417,41 @@ test('maxBodySize rejects a larger response', async () => {
   expect((await limited.get(`${BASE}/echo`)).status).toBe(200);
 });
 
+test('cookies are one field each over HTTP/2, one header otherwise', async () => {
+  const sent = async (headers: object, version: number | string) => {
+    const { cmd } = await build('https://example.test/', {
+      headers,
+      http: typeof version === 'string' ? version : { version },
+    });
+    return cmd.filter((_, i) => cmd[i - 1] === '-H');
+  };
+
+  const pairs = [
+    ['x-first', '1'],
+    ['cookie', 'a=1; b=2'],
+    ['x-mid', '1'],
+    ['cookie', 'c=3'],
+  ];
+
+  expect(await sent(pairs, 2)).toEqual([
+    'x-first: 1',
+    'cookie: a=1',
+    'cookie: b=2',
+    'x-mid: 1',
+    'cookie: c=3',
+  ]);
+  expect(await sent({ Cookie: 'a=1;b=2 ; c=3;' }, 2)).toEqual([
+    'Cookie: a=1',
+    'Cookie: b=2',
+    'Cookie: c=3',
+  ]);
+
+  const joined = ['x-first: 1', 'cookie: a=1; b=2; c=3', 'x-mid: 1'];
+  expect(await sent(pairs, 1.1)).toEqual(joined);
+  expect(await sent(pairs, 3)).toEqual(joined);
+  expect(await sent(pairs, '3-only')).toEqual(joined);
+});
+
 test('the options of the caller are not modified', async () => {
   const options = {};
   const init = {};
