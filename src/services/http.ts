@@ -16,7 +16,10 @@ import { CurlExit, abortError, drainStderrStream, runSingle } from './exec';
 import { enqueue, resolveReuse } from './reuse';
 import { libcurlBackend, resolveLibcurl } from './libcurl';
 
-let concurrentRequests = 0;
+// Process-wide fallback scope, used only for direct `Http` callers that don't
+// thread a per-client scope (the `BunCurl2` class always threads its own, so
+// each client throttles independently — see `GlobalInit.__concurrencyScope`).
+const globalConcurrencyScope = { count: 0 };
 
 const UTF8_DECODER = new TextDecoder('utf-8');
 
@@ -195,7 +198,8 @@ export default async function Http<T = any, U extends boolean = false>(
     );
 
   const maxConcurrent = init.maxConcurrentRequests ?? 250;
-  if (concurrentRequests >= maxConcurrent)
+  const scope = init.__concurrencyScope ?? globalConcurrencyScope;
+  if (scope.count >= maxConcurrent)
     throw concurrentError(maxConcurrent, options, url);
 
   const uriObj = new URL(url);
@@ -226,7 +230,7 @@ export default async function Http<T = any, U extends boolean = false>(
     }
   }
 
-  concurrentRequests++;
+  scope.count++;
 
   try {
     const tsStart = performance.now();
@@ -430,7 +434,7 @@ export default async function Http<T = any, U extends boolean = false>(
       return options.transformResponse ? options.transformResponse(resp) : resp;
     }
   } finally {
-    concurrentRequests--;
+    scope.count--;
   }
 }
 

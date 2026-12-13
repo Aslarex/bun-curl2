@@ -71,6 +71,17 @@ export class BunCurl2<U extends boolean = false> {
   private cache?: CacheInstance;
 
   /**
+   * Per-instance concurrency scope. Threaded into every request's `init` so
+   * this client's `maxConcurrentRequests` throttles only ITS OWN in-flight
+   * requests, instead of sharing one process-wide counter with every other
+   * `BunCurl2` instance (which let a default-250 client be starved by an
+   * unrelated `Infinity` client). See `GlobalInit.__concurrencyScope`.
+   *
+   * @private
+   */
+  private concurrencyScope = { count: 0 };
+
+  /**
    * Creates an instance of BunCurl2.
    *
    * @param args - Global initialization options merged with cache settings.
@@ -188,7 +199,11 @@ export class BunCurl2<U extends boolean = false> {
     return HTTPRequest<T, U>(
       url,
       { ...options, method, stream: false },
-      { ...this.args, cache: this.cache },
+      {
+        ...this.args,
+        cache: this.cache,
+        __concurrencyScope: this.concurrencyScope,
+      },
     );
   }
 
@@ -312,6 +327,7 @@ export class BunCurl2<U extends boolean = false> {
     return HTTPRequest(url, { ...options, stream: true }, {
       ...this.args,
       cache: this.cache,
+      __concurrencyScope: this.concurrencyScope,
     } as GlobalInit & {
       redirectsAsUrls?: false;
       cache?: CacheInstance;

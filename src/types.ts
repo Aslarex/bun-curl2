@@ -168,6 +168,21 @@ type GlobalInit = {
   maxConcurrentRequests?: number;
 
   /**
+   * @internal
+   * Per-client concurrency scope. The `BunCurl2` class threads a fresh object
+   * (one per instance) through here automatically, so each client's
+   * `maxConcurrentRequests` throttles only that client's OWN in-flight
+   * requests. Without it, a single process-wide counter was shared by every
+   * `BunCurl2` instance: a client left at the default 250 could be starved by
+   * an unrelated client set to `Infinity`, since both incremented the same
+   * global count. When this is absent (a direct `Http` caller that did not set
+   * one) a shared process-wide scope is used, preserving the old behaviour.
+   *
+   * Not part of the public API — do not set it by hand.
+   */
+  __concurrencyScope?: { count: number };
+
+  /**
    * @description
    * If `ResponseInit.redirects` should only contain **URL**-strings instead of **Response** objects
    * @default false
