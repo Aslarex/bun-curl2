@@ -16,9 +16,7 @@ import { CurlExit, abortError, drainStderrStream, runSingle } from './exec';
 import { enqueue, resolveReuse } from './reuse';
 import { libcurlBackend, resolveLibcurl } from './libcurl';
 
-// Process-wide fallback scope, used only for direct `Http` callers that don't
-// thread a per-client scope (the `BunCurl2` class always threads its own, so
-// each client throttles independently — see `GlobalInit.__concurrencyScope`).
+// In-flight counter for direct `Http` calls. `BunCurl2` instances pass their own.
 const globalConcurrencyScope = { count: 0 };
 
 const UTF8_DECODER = new TextDecoder('utf-8');

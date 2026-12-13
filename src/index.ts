@@ -71,11 +71,7 @@ export class BunCurl2<U extends boolean = false> {
   private cache?: CacheInstance;
 
   /**
-   * Per-instance concurrency scope. Threaded into every request's `init` so
-   * this client's `maxConcurrentRequests` throttles only ITS OWN in-flight
-   * requests, instead of sharing one process-wide counter with every other
-   * `BunCurl2` instance (which let a default-250 client be starved by an
-   * unrelated `Infinity` client). See `GlobalInit.__concurrencyScope`.
+   * In-flight request counter, checked against `maxConcurrentRequests`.
    *
    * @private
    */
