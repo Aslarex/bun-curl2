@@ -1,9 +1,12 @@
 import type { GlobalInit, LibcurlOptions } from '../types';
+import type { CurlSupport } from '../models/constants';
 export type WorkerRequest = {
     type: 'request';
     id: number;
     cmd: string[];
     body?: Uint8Array;
+    /** Use a connection that no other request has used or will use. */
+    fresh?: boolean;
 } | {
     type: 'abort';
     id: number;
@@ -13,6 +16,10 @@ export type WorkerRequest = {
 export type WorkerReply = {
     type: 'ready';
     multi: number;
+    wake: number;
+    version: number;
+    features: number;
+    ares: boolean;
 } | {
     type: 'done';
     id: number;
@@ -26,8 +33,10 @@ export type WorkerReply = {
     type: 'closed';
 };
 export type Backend = {
+    /** What the library supports, like `curlSupport` for a binary. */
+    supports: CurlSupport;
     /** Resolves with the raw output, like the stdout of `curl -i`. */
-    request(cmd: string[], signal?: AbortSignal, body?: Buffer): Promise<string>;
+    request(cmd: string[], signal?: AbortSignal, body?: Buffer, fresh?: boolean): Promise<string>;
     close(): Promise<void>;
 };
 export declare function resolveLibcurl(init: GlobalInit): LibcurlOptions | null;

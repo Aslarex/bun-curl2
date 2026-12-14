@@ -2,6 +2,28 @@
 
 > **Note:** Dates are formatted as `yyyy-mm-dd`.
 
+## [0.0.40] - Unreleased
+
+libcurl backend:
+
+- **New:** `RequestInit.proxyReuse` and `libcurl.proxyReuse`. Set to `false` for rotating proxies: every proxied request then opens a connection of its own and closes it afterwards, so it gets its own exit address, and a slow or dead exit only affects that one request. By default requests through the same proxy and credentials still share connections.
+- **New:** `libcurl.maxConnections` limits the idle connections kept open for later requests.
+- **Change:** On Linux the worker waits on epoll and only touches the requests whose sockets are ready. Its cost used to grow with every request in flight, so a few thousand slow requests (a slow proxy is enough) slowed down all the others. Other systems wait through libcurl like before, and so does Linux with `BUN_CURL2_LIBCURL_POLL=1` in the environment.
+- **Change:** The host of a proxy is resolved once and handed to cURL (`--resolve`), also for the binary. libcurl used to start a lookup of its own, on a thread of its own, for every new connection to the proxy, and a burst of requests through one gateway ran into resolve and connect timeouts. Not with `dns.cache: false`.
+- **Change:** The pool of idle connections is sized by the most requests that were in flight at once. It used to shrink whenever fewer were, closing connections that the next requests had to open again.
+
+Fixes:
+
+- `maxConcurrentRequests` counted the requests of every client in the process, so a client could be refused with `ERR_CONCURRENT_REQUESTS_REACHED` because of another client's load. Each `BunCurl2` instance now counts its own.
+- libcurl backend: after a request timed out on an HTTP/2 connection through a proxy, that connection stayed in the pool. If the exit behind the proxy was gone, every later request was sent into it and timed out as well. A connection on which nothing arrived while the request waited is now dropped: a tunnel through a proxy right away, a direct connection once no other request uses it. On Linux.
+- libcurl backend: `destroy()` called on several clients at the same time never resolved, and a request issued while the backend was closing could reach it after it was gone. The first request after `destroy()` starts a new backend.
+- libcurl backend: connections that were being closed when the last request finished stayed open until the next request.
+- libcurl backend: an address passed with `--resolve` stayed in the DNS cache for the lifetime of the process. It now expires like a looked up one.
+- libcurl backend: what a request can use (HTTP/2, HTTP/3, `dns.servers`, `http.keepAliveProbes`) was read from the cURL binary, also for requests that never touch it. Without a matching binary in `PATH` or `executablePath` they were sent over HTTP/1.1. It is now read from the library. Streams and the fallback still go by the binary.
+- `dns`: an object with only some fields dropped the defaults of the others, so `dns: { servers }` or `dns: { doh }` turned the DNS cache off, and `dns: { resolve }` was ignored. Every field now has its own default, and `resolve` also works with `cache: false`. This changes two things: `dns: { doh }` looks the host up locally first like `libcurl.doh` always did (add `cache: false` to resolve through DoH only), and a `dns` object without `servers` uses `1.1.1.1` and `1.0.0.1` on cURL builds with c-ares (`servers: []` for the resolver of the system).
+- `tls`: the TLS version range was set to 1.2 - 1.3 whenever a `tls` object was passed, so `tls: { insecure: true }` or `tls: { ciphers }` also replaced the range of cURL, or of an impersonation target. It is now only set with `tls.versions`.
+- A body of bytes (`ArrayBuffer`, typed array, `Blob`, stream) was sent as `application/x-www-form-urlencoded`, the default of cURL. It is now sent without a `Content-Type` unless one is set in `headers`, a `Blob` with its `type`.
+
 ## [0.0.39] - 2026-12-10
 
 Nothing changes unless one of the new options is set.

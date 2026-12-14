@@ -196,8 +196,9 @@ type GlobalInit = {
      * requests, including requests issued one after another.
      *
      * The library decides the TLS and HTTP fingerprint, so use the one that
-     * belongs to your **cURL** binary. If it cannot be loaded, a warning is
-     * printed and the binary is used.
+     * belongs to your **cURL** binary. What a request can use (HTTP/2,
+     * HTTP/3, ...) is read from the library. If it cannot be loaded, a
+     * warning is printed and the binary is used.
      *
      * Streamed requests always use the binary. `RequestInit.env`,
      * `executablePath` and `reuse` do not apply to requests sent this way.
@@ -227,6 +228,10 @@ interface LibcurlOptions {
      */
     doh?: string;
     /**
+     * Default for `RequestInit.proxyReuse`.
+     */
+    proxyReuse?: boolean;
+    /**
      * Resume TLS sessions when a new connection to a known host is opened,
      * like a browser on a return visit. A resumed handshake carries the
      * `pre_shared_key` extension, which a first handshake does not.
@@ -249,6 +254,14 @@ interface LibcurlOptions {
      * @default 100
      */
     maxStreams?: number;
+    /**
+     * Maximum amount of idle connections kept open for later requests. When
+     * it is reached, the connection that was idle the longest is closed.
+     *
+     * By default four per request of the largest amount of requests that were
+     * in flight at once, and at least 64.
+     */
+    maxConnections?: number;
 }
 interface ReuseOptions {
     /**
@@ -301,6 +314,20 @@ interface Connection {
      */
     proxy?: string;
     /**
+     * Whether a connection through the proxy may be kept open and shared with
+     * other requests through the same proxy and credentials.
+     *
+     * Set to `false` for rotating proxies. The request then opens a connection
+     * of its own and closes it afterwards, so it gets its own exit address,
+     * and a slow or dead exit only affects that one request.
+     *
+     * Only with `GlobalInit.libcurl`. The **cURL** binary never shares a
+     * proxied connection between requests issued one after another.
+     *
+     * @default true
+     */
+    proxyReuse?: boolean;
+    /**
      * TLS-specific configurations.
      */
     tls?: {
@@ -312,8 +339,10 @@ interface Connection {
             TLS13?: string[] | string;
         };
         /**
-         * Supported TLS versions.
-         * @default 771,772
+         * Supported TLS versions, the lowest and the highest are used.
+         *
+         * By default the range is left to **cURL**, or to the impersonation
+         * target.
          */
         versions?: (typeof TLS)[keyof typeof TLS][];
         /**
@@ -433,6 +462,8 @@ interface ExtraOptions<T, U extends boolean> {
     compress?: boolean;
     /**
      * DNS Configuration options
+     *
+     * Every field has its own default, also when only some are set.
      */
     dns?: {
         /**
@@ -441,6 +472,9 @@ interface ExtraOptions<T, U extends boolean> {
          *
          * Each server should be provided as a string (e.g., "8.8.8.8").
          *
+         * An empty array leaves the choice to **cURL**.
+         *
+         * @default ['1.1.1.1', '1.0.0.1']
          * @requires cURL build with **c-ares**
          */
         servers?: string[];
@@ -457,6 +491,8 @@ interface ExtraOptions<T, U extends boolean> {
         /**
          * @description
          * Directly connect to the target with following IP to skip DNS lookup
+         *
+         * Also used with `cache: false`.
          * @format `ip`
          */
         resolve?: string;
@@ -465,7 +501,7 @@ interface ExtraOptions<T, U extends boolean> {
          * URL of a DNS-over-HTTPS resolver, passed as `--doh-url`.
          *
          * Only used for hosts that are not already resolved through `cache`
-         * or `resolve`.
+         * or `resolve`. With `cache: false` every host is resolved through it.
          */
         doh?: string;
     };
@@ -490,6 +526,10 @@ type BodyInit = string | Record<string, any> | Blob | BufferSource | FormData | 
 interface BaseRequestInit {
     /**
      * The request body
+     *
+     * Objects are sent as JSON, and text gets the `Content-Type` it looks
+     * like. Bytes (`ArrayBuffer`, typed arrays, streams) are sent without one
+     * unless it is set in `headers`, a `Blob` with its `type`.
      */
     body?: BodyInit;
     /**

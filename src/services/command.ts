@@ -5,12 +5,12 @@ import {
   CURL,
   curlSupport,
   type CurlSupport,
-  TLS,
   DNS_CACHE,
   HTTP,
   PROTOCOL_PORTS,
 } from '../models/constants';
 import formatProxyString from '../models/proxy';
+import TTLCache from './cache';
 import {
   containsAlphabet,
   determineContentType,
@@ -19,7 +19,7 @@ import {
 } from '../models/utils';
 import { sortHeaders } from '../models/headers';
 import { resolveReuse } from './reuse';
-import { resolveLibcurl } from './libcurl';
+import { libcurlBackend, resolveLibcurl } from './libcurl';
 
 const encoder = new TextEncoder();
 
@@ -37,6 +37,76 @@ const MAX_ARG_BODY = 8192;
 
 // Proxies of these types leave name resolution to the client.
 const LOCAL_DNS_PROXY = /^socks(4|5):\/\//i;
+
+// Host and port of a formatted proxy string, unless the host is an address
+// in brackets.
+const PROXY_HOST = /^[^:]+:\/\/(?:.*@)?([^@:[\]]+):(\d+)$/;
+
+type ProxyAddresses = { addresses: string[]; next: number };
+
+const PROXY_DNS = new TTLCache<ProxyAddresses>({
+  maxItems: 255,
+  noInterval: true,
+});
+const proxyLookups = new Map<string, Promise<ProxyAddresses | null>>();
+
+/** IPv4 addresses of a proxy host. Requests issued together share a lookup. */
+function lookupProxy(host: string, ttl: number) {
+  let pending = proxyLookups.get(host);
+  if (!pending) {
+    pending = dns
+      .lookup(host, { family: 4 })
+      .then((records) => {
+        const addresses = records
+          .map((record) => record.address)
+          .filter(isValidIPv4);
+        if (!addresses.length) return null;
+        const entry = { addresses, next: 0 };
+        PROXY_DNS.set(host, entry, ttl);
+        return entry;
+      })
+      .catch(() => null)
+      .finally(() => proxyLookups.delete(host));
+    proxyLookups.set(host, pending);
+  }
+  return pending;
+}
+
+/**
+ * Resolves the host of the proxy here, once for all requests, and hands
+ * cURL the address. Left to itself, every new connection to the proxy
+ * starts a lookup of its own, and a burst of requests becomes a burst of
+ * DNS queries (and of resolver threads inside libcurl).
+ */
+async function buildProxyDNS<T, U extends boolean>(
+  proxy: string,
+  options: RequestInit<T, U>,
+  cmd: string[],
+  supports: CurlSupport,
+) {
+  const cache = options.dns?.cache;
+  if (!cache || !supports.DNS_RESOLVE) return;
+
+  const match = PROXY_HOST.exec(proxy);
+  if (!match) return;
+  const [, host, port] = match;
+  if (
+    !containsAlphabet(host) ||
+    host === 'localhost' ||
+    host.endsWith('.localhost')
+  ) {
+    return;
+  }
+
+  const entry =
+    PROXY_DNS.get(host) ??
+    (await lookupProxy(host, (typeof cache === 'number' ? cache : 30) * 1000));
+  if (!entry) return;
+
+  // A host with several addresses gets its connections spread over them.
+  const address = entry.addresses[entry.next++ % entry.addresses.length];
+  cmd.push(CURL.DNS_RESOLVE, `${host}:${port}:${address}`);
+}
 
 async function buildMultipartBody(formData: FormData) {
   const boundary =
@@ -84,7 +154,11 @@ async function prepareRequestBody(body: unknown) {
     ArrayBuffer.isView(body)
   ) {
     if ((body as any) instanceof Blob) {
-      return { body: Buffer.from(await (body as Blob).arrayBuffer()) };
+      const blob = body as Blob;
+      return {
+        body: Buffer.from(await blob.arrayBuffer()),
+        type: blob.type || undefined,
+      };
     }
     if (ArrayBuffer.isView(body)) {
       // Only the bytes the view covers, not its whole buffer.
@@ -157,27 +231,31 @@ function buildTLSOptions<T, U extends boolean>(
 
   if (tlsOpts.insecure) cmd.push(CURL.INSECURE);
 
-  const tlsVers = tlsOpts.versions ?? [TLS.Version12, TLS.Version13];
-  let low = tlsVers[0];
-  let high = tlsVers[0];
-  for (let i = 1; i < tlsVers.length; i++) {
-    const v = tlsVers[i];
-    if (v < low) low = v;
-    if (v > high) high = v;
+  // Without `versions` the range is left to cURL, or to the impersonation
+  // target: another option of `tls` must not replace it.
+  const tlsVers = tlsOpts.versions;
+  let high: number | undefined;
+  if (tlsVers?.length) {
+    let low = (high = tlsVers[0]);
+    for (let i = 1; i < tlsVers.length; i++) {
+      const v = tlsVers[i];
+      if (v < low) low = v;
+      if (v > high) high = v;
+    }
+
+    const tlsMap: Record<number, { flag: string; str: string }> = {
+      769: { flag: CURL.TLSv1_0, str: '1.0' },
+      770: { flag: CURL.TLSv1_1, str: '1.1' },
+      771: { flag: CURL.TLSv1_2, str: '1.2' },
+      772: { flag: CURL.TLSv1_3, str: '1.3' },
+    };
+
+    const lo = tlsMap[low];
+    if (lo) cmd.push(lo.flag);
+
+    const hi = tlsMap[high];
+    if (hi) cmd.push(CURL.TLS_MAX, hi.str);
   }
-
-  const tlsMap: Record<number, { flag: string; str: string }> = {
-    769: { flag: CURL.TLSv1_0, str: '1.0' },
-    770: { flag: CURL.TLSv1_1, str: '1.1' },
-    771: { flag: CURL.TLSv1_2, str: '1.2' },
-    772: { flag: CURL.TLSv1_3, str: '1.3' },
-  };
-
-  const lo = tlsMap[low];
-  if (lo) cmd.push(lo.flag);
-
-  const hi = tlsMap[high];
-  if (hi) cmd.push(CURL.TLS_MAX, hi.str);
 
   const c = tlsOpts.ciphers;
   if (c) {
@@ -188,7 +266,7 @@ function buildTLSOptions<T, U extends boolean>(
         Array.isArray(DEFAULT) ? DEFAULT.join(':') : DEFAULT,
       );
     }
-    if (TLS13 && high >= 772) {
+    if (TLS13 && (high === undefined || high >= 772)) {
       cmd.push(
         CURL.TLS13_CIPHERS,
         Array.isArray(TLS13) ? TLS13.join(':') : TLS13,
@@ -212,14 +290,15 @@ async function buildDNSOptions<T, U extends boolean>(
 
   if (!dnsOpts) return;
 
-  if (dnsOpts.servers && supports.DNS_SERVERS) {
+  if (dnsOpts.servers?.length && supports.DNS_SERVERS) {
     cmd.push(CURL.DNS_SERVERS, dnsOpts.servers.join(','));
   }
 
   // cURL resolves localhost itself, to both address families.
   const host = url.hostname;
+  const useCache = !!dnsOpts.cache;
   if (
-    !dnsOpts.cache ||
+    (!useCache && !dnsOpts.resolve) ||
     !supports.DNS_RESOLVE ||
     !containsAlphabet(host) ||
     host[0] === '[' ||
@@ -230,9 +309,9 @@ async function buildDNSOptions<T, U extends boolean>(
   }
 
   let resolveIP = dnsOpts.resolve;
-  const cached = DNS_CACHE.get(host);
+  const cached = useCache ? DNS_CACHE.get(host) : null;
 
-  if (!resolveIP) {
+  if (!resolveIP && useCache) {
     if (cached) {
       resolveIP = cached;
     } else if (!proxy || LOCAL_DNS_PROXY.test(proxy)) {
@@ -246,7 +325,7 @@ async function buildDNSOptions<T, U extends boolean>(
   }
 
   if (resolveIP && isValidIPv4(resolveIP)) {
-    if (!cached) {
+    if (useCache && !cached) {
       // The cache counts in milliseconds, the option in seconds.
       DNS_CACHE.set(
         host,
@@ -272,6 +351,7 @@ export default async function BuildCommand<T, U extends boolean>(
   options: RequestInit<T, U>;
 }> {
   let urlStr = url.toString();
+  const stream = options.stream;
 
   const tr1 = options.transformRequest;
   const tr2 = init.transformRequest;
@@ -297,7 +377,11 @@ export default async function BuildCommand<T, U extends boolean>(
   }
 
   const exe = init.executablePath || 'curl';
-  const supports = await curlSupport(exe);
+  const libcurl = resolveLibcurl(init);
+  // Features are those of what runs the request: the library, or the binary
+  // for streams and when the library cannot be loaded.
+  const backend = libcurl && !stream ? await libcurlBackend(libcurl) : null;
+  const supports = backend?.supports ?? (await curlSupport(exe));
 
   const maxTime = options.maxTime ?? 10;
   const connTimeout = options.connectionTimeout ?? 5;
@@ -329,7 +413,6 @@ export default async function BuildCommand<T, U extends boolean>(
   const tlsSessions = resolveReuse(init, supports)?.tlsSessions;
   if (tlsSessions && !options.proxy) cmd.push(CURL.SSL_SESSIONS, tlsSessions);
 
-  const libcurl = resolveLibcurl(init);
   const target = options.impersonate ?? libcurl?.impersonate;
   if (target) cmd.push(CURL.IMPERSONATE, target);
   if (libcurl?.tlsSessions === false) cmd.push(CURL.NO_SESSIONID);
@@ -337,6 +420,7 @@ export default async function BuildCommand<T, U extends boolean>(
   const proxy = options.proxy ? formatProxyString(options.proxy) : undefined;
 
   await buildDNSOptions(url, options, cmd, supports, proxy, libcurl?.doh);
+  if (proxy) await buildProxyDNS(proxy, options, cmd, supports);
 
   // Lets cURL refuse a response that announces a larger body.
   if (init.maxBodySize && !options.stream && method !== 'HEAD') {
@@ -451,8 +535,13 @@ export default async function BuildCommand<T, U extends boolean>(
     cmd.push(CURL.HEADER, `${out[i][0]}: ${out[i][1]}`);
   }
 
-  if (prepared?.type && !hasCt) {
-    cmd.push(CURL.HEADER, `content-type: ${prepared.type}`);
+  // Bytes have no type unless the caller names one. The empty header keeps
+  // cURL from adding `application/x-www-form-urlencoded`.
+  if (prepared && !hasCt) {
+    cmd.push(
+      CURL.HEADER,
+      prepared.type ? `content-type: ${prepared.type}` : 'content-type:',
+    );
   }
 
   // cURL picks GET, or POST with a body, by itself. `-X` would also force

@@ -21,7 +21,7 @@ const globalConcurrencyScope = { count: 0 };
 
 const UTF8_DECODER = new TextDecoder('utf-8');
 
-const DEFAULT_DNS = { cache: true, servers: ['1.1.1.1', '1.0.0.1'] };
+const DEFAULT_DNS_SERVERS = ['1.1.1.1', '1.0.0.1'];
 const DEFAULT_HTTP = { keepAlive: true, keepAliveProbes: 3 };
 const DEFAULT_TCP = { fastOpen: true, noDelay: true };
 
@@ -358,15 +358,23 @@ export default async function Http<T = any, U extends boolean = false>(
         rerunFn as any,
       ) as ResponseInit<ReadableStream<Uint8Array>, U>;
     } else {
-      const supports = await curlSupport(build.cmd[0]);
-      const reuse = resolveReuse(init, supports);
       const libcurl = resolveLibcurl(init);
       const backend = libcurl ? await libcurlBackend(libcurl) : null;
+      // Only the binary batches, and only then is it asked what it supports.
+      const reuse = backend
+        ? null
+        : resolveReuse(init, await curlSupport(build.cmd[0]));
 
       let stdout: string;
       try {
         stdout = backend
-          ? await backend.request(build.cmd, options.signal, build.body)
+          ? await backend.request(
+              build.cmd,
+              options.signal,
+              build.body,
+              !!options.proxy &&
+                (options.proxyReuse ?? libcurl!.proxyReuse) === false,
+            )
           : // A body on stdin cannot be shared with the rest of a batch.
             reuse?.batch && !build.body
             ? await enqueue(reuse, build, options)
@@ -449,7 +457,11 @@ function prepareOptions<T, U extends boolean>(
   options: RequestInit<T, U>,
   init: GlobalInit & { cache?: CacheInstance },
 ) {
-  if (!options.dns) options.dns = DEFAULT_DNS;
+  options.dns = {
+    ...options.dns,
+    cache: options.dns?.cache ?? true,
+    servers: options.dns?.servers ?? DEFAULT_DNS_SERVERS,
+  };
   options.parseJSON = options.parseJSON ?? init.parseJSON ?? true;
   options.method = options.method ?? 'GET';
   options.compress = options.compress ?? init.compress ?? true;

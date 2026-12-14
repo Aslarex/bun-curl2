@@ -1,147 +1,312 @@
-# BunCurl2 🚀
+# bun-curl2
 
-BunCurl2 is a **super-fast, fetch-like HTTP client** for [Bun](https://bun.sh)! Built and maintained as a solo project, it leverages Bun’s powerful child processes combined with cURL to deliver blazing performance, advanced TLS options, and flexible caching solutions.
+A fetch-like HTTP client for [Bun](https://bun.sh) that sends its requests with
+cURL: the `curl` binary, or a libcurl shared library loaded into the Bun
+process.
 
----
+What your cURL build can do, the client can do. With
+[curl-impersonate](https://github.com/lexiforest/curl-impersonate) requests
+carry the TLS and HTTP/2 fingerprint of a browser. The client adds connection
+reuse, a response cache (Redis or in memory), streaming and typed responses.
 
-## ✨ Features
+```ts
+import BunCurl2 from 'bun-curl2';
 
-- **Fetch-like API:**  
-  Intuitive and familiar HTTP methods (`GET`, `POST`, etc.) with extended capabilities.
-- **Lightning Fast:**  
-  Powered by Bun’s child processes and optimized cURL integration.
-- **HTTP/2 & HTTP/3 Support:**  
-  Take advantage of modern protocols (requires appropriate cURL build).
-- **Custom TLS & Ciphers:**  
-  Enhance security by fine-tuning TLS settings.
-- **Flexible Caching:**
-  - **Default (recommended):** Redis, ideal for persistent or long-lived caching.
-  - **Optional:** Local, memory-based caching using JavaScript's Map object, suitable for short-term caching within the same process.
-- **Connection Reuse:**  
-  Requests issued together share connections instead of opening one each.
-  An opt-in libcurl backend keeps them open between all requests.
-- **Type-Safe Requests & Responses:**  
-  Enjoy clear and maintainable TypeScript typings.
+const client = new BunCurl2();
 
----
+const res = await client.get<{ id: number }>('https://api.example.com/item');
 
-## 📜 Changelog
+res.status; // 200
+res.response; // { id: 1 }
+```
 
-> **What's New?**  
-> Stay informed about updates and improvements by checking **[Changelog](./CHANGELOG.md)**.  
+- [Install](#install)
+- [Usage](#usage): [client](#client), [request](#request),
+  [response](#response), [errors](#errors),
+  [differences from fetch](#differences-from-fetch)
+- [Impersonation](#impersonation)
+- [Proxies](#proxies)
+- [Connection reuse](#connection-reuse): [libcurl backend](#libcurl-backend),
+  [batching with the binary](#batching-with-the-binary)
+- [Cache](#cache)
+- [Streaming](#streaming)
+- [DNS](#dns)
+- [Options](#options): [client](#client-options), [request](#request-options)
+- [Changelog](./CHANGELOG.md)
 
----
-
-## ⚙️ Installation
+## Install
 
 ```bash
 bun add bun-curl2
 ```
 
----
+Needs Bun >= 1.2.0 and cURL >= 7.43.0: `curl` from `PATH`, or the binary set
+with `executablePath`.
 
-## 📋 Requirements
+| Feature                | Needs                                   |
+| ---------------------- | --------------------------------------- |
+| HTTP/2, HTTP/3         | a cURL built with them                  |
+| `impersonate`          | curl-impersonate                        |
+| `libcurl`              | libcurl >= 7.73.0, not on Apple Silicon |
+| `reuse`                | cURL >= 7.75.0                          |
+| `reuse.tlsSessions`    | cURL >= 8.12.0 built with `SSLS-EXPORT` |
+| `dns.servers`          | a cURL built with c-ares                |
+| `http.keepAliveProbes` | cURL >= 8.9.0                           |
+| `tcp.fastOpen`         | cURL >= 7.49.0                          |
+| Redis cache            | Bun >= 1.2.9, or the `redis` package    |
 
-| Tool | Minimum Version | Recommended Version |
-| ---- | --------------- | ------------------- |
-| Bun  | ^1.2.0          | Latest              |
-| cURL | ^7.43.0         | Latest              |
+The features of the binary are read from `curl --version` on its first request,
+those of a `libcurl` library when it is loaded. `reuse`, `dns.servers`,
+`http.keepAliveProbes` and `tcp` are left out when they are not supported.
+Everything else is passed on, and the request fails if cURL does not know the
+option.
 
-> **Note:** For optimal performance and compatibility, always use the latest versions.  
-> Options that need a newer cURL are left out when the binary in use (`executablePath`, or `curl` from `PATH`) does not support them.  
-> I personally use [stunnel/static-curl](https://github.com/stunnel/static-curl) with quictls for cURL builds.
+[stunnel/static-curl](https://github.com/stunnel/static-curl) has static builds
+with HTTP/3.
 
----
+## Usage
 
-## 📡 Usage
-
-### Recommended: Creating a Client Instance
-
-This approach provides the best experience with advanced configurations and caching.
+### Client
 
 ```ts
-import BunCurl2, { RequestInit, ResponseInit } from 'bun-curl2';
+import BunCurl2 from 'bun-curl2';
 
-// Create a new client with customized options and caching.
 const client = new BunCurl2({
-  defaultAgent: 'MyCustomAgent/1.0',
-  compress: true,
-  cache: {
-    mode: 'redis', // Recommended caching mode
-    options: { url: 'redis://localhost:6379' },
-    defaultExpiration: 60, // Cache expiration in seconds
-  },
-  tcp: {
-    fastOpen: true,
-    noDelay: true,
-  },
-  transformRequest: opts => opts,
+  defaultAgent: 'my-app/1.0',
+  maxConcurrentRequests: 500,
 });
 
-// (Optional) Initialize cache if caching is enabled.
-await client.connect();
+const res = await client.post('https://api.example.com/items', {
+  headers: { authorization: 'Bearer token' },
+  body: { name: 'a' }, // sent as JSON
+  maxTime: 15,
+});
 
-// Make a GET request with type-safe response handling:
-const req: ResponseInit<Record<string, string>> = await client.get(
-  'https://api.example.com/data',
-  { cache: true }
-);
-
-/*
-Response Details:
-- status: HTTP status code
-- response: Parsed response (here: Record<string, string>)
-- headers: Headers instance
-- Helper methods: json(), text(), arrayBuffer(), blob()
-*/
-console.log('Status:', req.status);
-console.log('Response:', req.response);
+if (!res.ok) throw new Error(`HTTP ${res.status}`);
+console.log(res.response);
 ```
 
-### Connection Reuse
+`get`, `head`, `post`, `put`, `patch`, `delete` and `fetch` (method in the
+options) take `(url, options)` and resolve with a [response](#response).
+`stream` is covered under [Streaming](#streaming). `connect()` opens the
+[cache](#cache), `destroy()` closes the cache and the libcurl backend.
 
-Every request runs in its own cURL process, so by default every request opens
-its own connection. Enable `reuse` to share them:
+Without a client:
 
 ```ts
-const client = new BunCurl2({ reuse: true });
+import { fetch } from 'bun-curl2';
 
-// One cURL process, multiplexed over a shared HTTP/2 connection.
-const responses = await Promise.all(
-  ids.map((id) => client.get(`https://api.example.com/items/${id}`)),
+const res = await fetch('https://example.com', { maxTime: 5 });
+
+// client options go third
+await fetch(
+  'https://example.com',
+  {},
+  { executablePath: '/opt/curl/bin/curl' },
 );
 ```
 
-- Requests to the same origin that are issued together run in one cURL
-  process and share its connections. Each request still resolves or rejects
-  on its own, as soon as its transfer is done.
-- Requests issued one after another (`await` in a loop) still open a new
-  connection each, because a connection cannot outlive its cURL process.
-  They resume the cached TLS session instead of doing a full handshake
-  (requires cURL >= 8.12.0 built with `SSLS-EXPORT`).
-- Streamed requests are not batched, and neither are requests with a binary
-  body or a text body over 8 KB (cURL reads those from stdin).
-- Requests with a `proxy` do not use the TLS session cache, so a session is
-  never resumed through another proxy.
+`Http`, `HTTP` and `HTTPRequest` are the same function. Use a client for
+caching, and to get a `maxConcurrentRequests` limit of its own: calls without
+one share a single counter.
+
+### Request
+
+All options are listed under [Request options](#request-options).
+
+| `body`                                               | Sent as    | `content-type`, unless set          |
+| ---------------------------------------------------- | ---------- | ----------------------------------- |
+| plain object, array                                  | JSON       | `application/json`                  |
+| string                                               | as it is   | guessed: JSON, urlencoded or text   |
+| `URLSearchParams`                                    | urlencoded | `application/x-www-form-urlencoded` |
+| `FormData`                                           | multipart  | `multipart/form-data`               |
+| `Blob`, `ArrayBuffer`, typed array, `ReadableStream` | bytes      | none, or the `type` of the `Blob`   |
+
+Headers are an object, a `Headers` instance or an array of pairs. They are sent
+in the order they are given. `Bun/<version>` is sent as `User-Agent` unless you
+set the header, `defaultAgent` or `impersonate`.
 
 ```ts
-const client = new BunCurl2({
-  reuse: {
-    window: 5, // wait up to 5 ms for more requests to the same origin (default: 0)
-    maxBatch: 50, // requests per cURL process
-    maxParallel: 6, // requests in flight at once, lower it to reuse HTTP/1.1 connections
-    tlsSessions: './tls-sessions', // keep TLS sessions between runs (default: removed on exit)
-  },
+await client.get('https://example.com', {
+  headers: [
+    ['accept', 'text/html'],
+    ['accept-language', 'en-US,en;q=0.9'],
+    ['cookie', 'a=1; b=2'],
+  ],
+  follow: 3, // at most 3 redirects, `false` for none
+  signal: AbortSignal.timeout(2000),
 });
 ```
 
-Batching requires cURL >= 7.75.0.
+### Response
 
-### libcurl Backend (opt-in)
+| Field                                         |                                                                        |
+| --------------------------------------------- | ---------------------------------------------------------------------- |
+| `response`                                    | The body, see below                                                    |
+| `status`, `ok`                                | Status code, and whether it is 2xx                                     |
+| `headers`                                     | `Headers`, with `raw()` for all values of each name                    |
+| `url`                                         | The URL of the final response                                          |
+| `redirects`, `redirected`                     | The responses that were followed, or their URLs with `redirectsAsUrls` |
+| `cached`                                      | `true` if it came from the cache                                       |
+| `type`                                        | `'error'` for a status of 400 and up, otherwise `'default'`            |
+| `elapsedTime`                                 | Milliseconds                                                           |
+| `options`                                     | The request options that were used                                     |
+| `text()`, `json()`, `arrayBuffer()`, `blob()` | The body in another form. Not promises                                 |
+| `rerun(overrides?)`                           | Sends the request again                                                |
 
-To keep connections open between requests issued one after another, point
-`libcurl` at a libcurl shared library. Requests then run inside the Bun
-process instead of spawning the cURL binary:
+`response` depends on the content type of the response:
+
+- `text/*`, JSON, XML, JavaScript: a string. If it holds a JSON object or array,
+  the parsed value (turn off with `parseJSON: false`).
+- Anything else: a binary string. Use `arrayBuffer()` or `blob()` for the bytes.
+
+### Errors
+
+A request rejects when cURL could not complete it. An HTTP error status is a
+normal response.
+
+| `code`                            | When                                                      | Also on the error     |
+| --------------------------------- | --------------------------------------------------------- | --------------------- |
+| `ERR_CURL_FAILED`                 | DNS, connect, TLS, proxy, timeout, unknown option         | `exitCode`, `options` |
+| `ERR_CONCURRENT_REQUESTS_REACHED` | The client has `maxConcurrentRequests` requests in flight | `options`             |
+| `ERR_BODY_SIZE_EXCEEDED`          | The body is larger than `maxBodySize`                     |                       |
+| `ERR_INVALID_RESPONSE`            | cURL returned no HTTP response                            |                       |
+| `ERR_CLIENT_INITIALIZATION`       | `connect()` could not open the cache                      | `cause`               |
+
+`exitCode` is the exit code of cURL, which is also the
+[error code of libcurl](https://curl.se/libcurl/c/libcurl-errors.html): 6 could
+not resolve, 7 could not connect, 28 timed out, 35 TLS handshake failed, 56
+connection reset. An aborted `signal` rejects with a `DOMException` named
+`AbortError`.
+
+```ts
+try {
+  await client.get(url, { maxTime: 5 });
+} catch (err: any) {
+  if (err.name === 'AbortError') return;
+  if (err.code === 'ERR_CURL_FAILED' && err.exitCode === 28) {
+    // timed out
+  }
+  throw err;
+}
+```
+
+### Differences from fetch
+
+- The result is not a `Response`. The body is already read: it is in
+  `res.response`, and `text()` and `json()` return it without a promise.
+- JSON is parsed for you.
+- A request times out after 10 seconds (`maxTime`), and after 5 while connecting
+  (`connectionTimeout`).
+- Up to 10 redirects are followed (`follow`).
+- A client rejects requests beyond 250 in flight (`maxConcurrentRequests`).
+- Headers go out in the order you give them.
+
+## Impersonation
+
+curl-impersonate makes a request look like a browser's: TLS handshake, HTTP/2
+settings and default headers. Give the client the library, the binary, or both,
+and pick a target.
+
+```ts
+const client = new BunCurl2({
+  executablePath: '/usr/local/bin/curl-impersonate',
+  libcurl: {
+    path: '/usr/local/lib/libcurl-impersonate.so',
+    impersonate: 'chrome', // target of every request
+  },
+});
+
+await client.get('https://example.com'); // chrome
+await client.get('https://example.com', { impersonate: 'firefox' });
+```
+
+With the binary alone, set the target per request, or for all of them with
+`transformRequest`:
+
+```ts
+const client = new BunCurl2({
+  executablePath: '/usr/local/bin/curl-impersonate',
+  transformRequest: (req) => ({ impersonate: 'chrome', ...req }),
+});
+```
+
+- Target names come from your build. Upstream curl-impersonate has versioned
+  ones like `chrome152`. An unknown target, or a cURL without `--impersonate`,
+  fails the request with `ERR_CURL_FAILED`.
+- The library is the faster of the two: no process per request, and connections
+  stay open like in a browser. See [libcurl backend](#libcurl-backend).
+- Set `executablePath` next to `libcurl`: streams and the fallback use the
+  binary. Left out, that is the `curl` in `PATH`.
+- No `Bun/<version>` user agent is added to these requests. If your build does
+  not send the browser's own, set `defaultAgent` or a `User-Agent` header.
+- `tls.versions` and `tls.ciphers` replace what the target would send, so leave
+  them out. `tls.insecure` does not touch the fingerprint.
+- A new connection to a known host resumes its TLS session, like a browser on a
+  return visit. `libcurl.tlsSessions: false` makes every handshake a first one.
+
+## Proxies
+
+```ts
+await client.get('https://example.com', { proxy: 'user:pass@gw.example:8000' });
+```
+
+Accepted forms, the protocol defaults to `http`:
+
+```
+host:port
+host:port:user:pass
+user:pass@host:port
+socks5h://user:pass@host:port
+http://[2001:db8::1]:8080
+```
+
+An invalid string throws before the request is sent.
+
+**Rotating proxies.** A gateway that hands out a new exit per connection only
+rotates if every request opens its own connection. The binary always does. The
+libcurl backend keeps connections open, so turn that off for proxied requests:
+
+```ts
+const client = new BunCurl2({
+  libcurl: { path: '/usr/local/lib/libcurl-impersonate.so', proxyReuse: false },
+});
+
+// or per request
+await client.get('https://example.com', { proxy, proxyReuse: false });
+```
+
+Each proxied request then gets a connection of its own, which is closed
+afterwards. A slow or dead exit only affects that one request.
+
+With `proxyReuse` left on (the default):
+
+- A connection or TLS session is never shared between different proxies or proxy
+  credentials, or between proxied and direct requests.
+- A build that can key connections by proxy credentials (curl-impersonate)
+  reuses them per proxy and user. Other builds open a connection per proxied
+  request anyway.
+- When a request times out on a tunnel on which nothing arrived while it waited,
+  the tunnel is dropped instead of being used again (Linux).
+
+The host of a proxy is resolved once (see `dns.cache`) and passed to cURL as an
+address, so a burst through one gateway is not a burst of DNS lookups.
+
+A proxy that fails shows up as `ERR_CURL_FAILED`, usually with `exitCode` 7, 28,
+35 or 56. Those are worth a retry.
+
+## Connection reuse
+
+With the binary every request is a cURL process, and a connection cannot outlive
+its process. Two ways around that:
+
+|                                   | `libcurl`         | `reuse`                     |
+| --------------------------------- | ----------------- | --------------------------- |
+| Requests issued together          | share connections | share connections           |
+| Requests issued one after another | share connections | new connection, TLS resumed |
+| Process per request               | no                | one per batch               |
+
+### libcurl backend
 
 ```ts
 const client = new BunCurl2({
@@ -152,103 +317,224 @@ await client.get('https://api.example.com/a'); // opens the connection
 await client.get('https://api.example.com/b'); // reuses it
 ```
 
-- The library decides the TLS and HTTP fingerprint. Use the library that
-  belongs to your cURL binary, otherwise requests will look different.
-- Options are applied the same way the cURL binary applies them, and
-  responses and errors have the same shape.
-- If the library cannot be loaded, a warning is printed and the binary is
-  used.
-- Streamed requests always use the binary. `env`, `executablePath` and
-  `reuse` do not apply to requests sent through libcurl.
-- `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` are read from the
-  environment of the Bun process, like the binary reads them.
-- The backend loads a worker file that ships next to the package entry. A
-  bundler that inlines the package leaves it out, and the binary is used.
-- Not supported on Apple Silicon. Requires libcurl >= 7.73.0.
-
-More options:
-
 ```ts
 const client = new BunCurl2({
   libcurl: {
     path: '/usr/local/lib/libcurl.so.4',
-    doh: 'https://1.1.1.1/dns-query', // default for `dns.doh`, like `--doh-url`
+    impersonate: 'chrome', // default for `impersonate`
+    doh: 'https://1.1.1.1/dns-query', // default for `dns.doh`
+    proxyReuse: false, // default for `proxyReuse`
     tlsSessions: true, // resume TLS sessions on new connections (default)
     maxStreams: 10, // requests per HTTP/2 connection at once (default: 100)
+    maxConnections: 500, // idle connections kept open
   },
 });
 ```
 
-With `tlsSessions` enabled, a new connection to a known host resumes
-its TLS session like a browser on a return visit, so that handshake carries
-the `pre_shared_key` extension. Set it to `false` if every handshake has to
-look like a first one.
+- Options, responses and errors are the same as with the binary.
+- The library decides the TLS and HTTP fingerprint. Use the one that belongs to
+  your cURL binary.
+- If the library cannot be loaded, a warning is printed and the binary is used.
+- Streams always use the binary. `env` and `reuse` do not apply.
+- Clients with the same `path`, `maxStreams` and `maxConnections` share a
+  backend. `destroy()` on any client closes all of them, and the next request
+  starts a new one.
+- `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR` are read from the
+  environment of the Bun process.
+- The backend runs in a worker file next to the package entry. A bundler that
+  inlines the package leaves it out, and the binary is used.
+- By default all requests to a host share one HTTP/2 connection. A lower
+  `maxStreams` spreads a burst over several, which is faster. libcurl may
+  announce the value in its SETTINGS frame, which changes the HTTP/2
+  fingerprint.
+- `maxConnections` defaults to four per request of the most requests that were
+  in flight at once, and at least 64.
+- When a request times out on a shared connection on which nothing arrived while
+  it waited, that connection is dropped: a tunnel through a proxy right away, a
+  direct connection once no other request uses it (Linux).
+- On Linux the worker waits on epoll, and requests in flight do not slow each
+  other down. Elsewhere, or with `BUN_CURL2_LIBCURL_POLL=1` in the environment,
+  it waits through libcurl, which gets slower with every request in flight.
 
-Proxies: a connection or TLS session is never shared between different
-proxies or proxy credentials, and never between proxied and direct requests.
-With most libcurl builds that means a proxied request opens its own
-connection, like the binary does. A build that can key connections by proxy
-credentials reuses them per proxy and user.
-
-By default all requests to a host share one HTTP/2 connection, like a
-browser. A lower `maxStreams` spreads large bursts over several connections,
-which is faster. libcurl may also announce the value in its HTTP/2 SETTINGS
-frame, which changes the HTTP/2 fingerprint.
-
-### Impersonation
-
-If you use curl-impersonate, or another cURL build with `--impersonate`,
-pick the browser to imitate with `impersonate`:
-
-```ts
-const client = new BunCurl2({
-  executablePath: '/path/to/curl-impersonate',
-});
-await client.get('https://example.com', { impersonate: 'chrome' });
-```
-
-The libcurl backend can also set a default target:
+### Batching with the binary
 
 ```ts
-const client = new BunCurl2({
-  libcurl: {
-    path: '/path/to/libcurl-impersonate.so',
-    impersonate: 'chrome',
-  },
-});
-await client.get('https://example.com'); // chrome
-await client.get('https://example.com', { impersonate: 'firefox' });
-```
+const client = new BunCurl2({ reuse: true });
 
-- A regular cURL does not have this option, and the request fails.
-- The available targets depend on your build.
-- These requests do not get the default `Bun/x.y.z` user agent. If your
-  build does not send the browser's own, set a `User-Agent` header or
-  `defaultAgent`.
-
-### Alternative: Direct `fetch`-like Usage
-
-For simpler use cases, you can directly use a familiar fetch-like syntax:
-
-```ts
-import { fetch } from 'bun-curl2';
-
-const req: ResponseInit<string> = await fetch<string>(
-  'https://www.example.com'
+// One cURL process, multiplexed over one HTTP/2 connection.
+const responses = await Promise.all(
+  ids.map((id) => client.get(`https://api.example.com/items/${id}`)),
 );
-
-console.log('Status:', req.status);
-console.log('Response:', req.response);
 ```
 
----
+```ts
+const client = new BunCurl2({
+  reuse: {
+    window: 5, // wait up to 5 ms for more requests to the same origin (default: 0)
+    maxBatch: 50, // requests per cURL process (default: 50, up to 300)
+    maxParallel: 6, // in flight at once, lower it to reuse HTTP/1.1 connections
+    tlsSessions: './tls-sessions', // keep TLS sessions between runs
+  },
+});
+```
 
-## 🤝 Contributing
+- Requests to the same origin that are issued together run in one cURL process.
+  Each still resolves or rejects on its own, when its transfer is done.
+- Requests issued one after another open a connection each and resume the cached
+  TLS session.
+- Not batched: streams, binary bodies, text bodies over 8 KB.
+- Requests with a `proxy` do not use the TLS session cache.
 
-Your feedback, issues, or pull requests are welcomed!
+## Cache
 
----
+```ts
+const client = new BunCurl2({
+  cache: {
+    mode: 'redis', // or 'local' for memory
+    options: { url: 'redis://localhost:6379' },
+    defaultExpiration: 60, // seconds (default: 5)
+  },
+});
 
-## 🏳️ License
+await client.connect(); // required, nothing is cached before it
 
-This project is licensed under the **[WTFPL](./LICENSE)**.
+const a = await client.get('https://api.example.com/data', { cache: true });
+const b = await client.get('https://api.example.com/data', { cache: true });
+b.cached; // true
+
+await client.destroy(); // closes the Redis connection
+```
+
+Only requests with `cache` are cached:
+
+```ts
+await client.get(url, {
+  cache: {
+    expire: 30, // seconds
+    keys: ['url', 'headers'], // what identifies the request (default: all)
+    validate: (res) => res.ok, // store only these
+    generate: (req) => req.url, // or build the key yourself
+  },
+});
+```
+
+- The key is made of `url`, `method`, `headers`, `body` and `proxy`.
+- Every response is stored, whatever its status. Use `validate` to choose.
+- Redis uses Bun's client. `useRedisPackage: true` uses the `redis` package,
+  `server` takes a client you already have.
+- A response served from the cache does not count as a request in flight.
+- Streams are not cached.
+
+## Streaming
+
+```ts
+const res = await client.stream('https://example.com/large.bin', {
+  maxTime: 300,
+});
+
+res.status; // headers are in before the body
+for await (const chunk of res.response) {
+  // Uint8Array
+}
+```
+
+- `response` is a `ReadableStream<Uint8Array>`. `text()`, `json()` and the like
+  throw.
+- `maxTime` still applies, 10 seconds by default.
+- If cURL gives up mid-body, the stream errors with `ERR_CURL_FAILED`.
+- `redirects` holds URLs.
+- Streams always run through the binary, and are not cached or batched.
+  `maxBodySize` does not apply.
+
+## DNS
+
+```ts
+await client.get('https://example.com', {
+  dns: {
+    cache: 120, // seconds, `true` is 30, `false` is off
+    resolve: '93.184.215.14', // connect to this IPv4 address, skip the lookup
+    servers: ['1.1.1.1'], // `--dns-servers`
+    doh: 'https://1.1.1.1/dns-query', // `--doh-url`
+  },
+});
+```
+
+- Defaults: `cache: true` and `servers: ['1.1.1.1', '1.0.0.1']`. Each applies
+  unless you set that field. `servers: []` leaves the choice to cURL.
+- With `cache`, the host is looked up once (IPv4) and passed to cURL with
+  `--resolve`.
+- `doh` only resolves what `cache` and `resolve` have not. Add `cache: false` to
+  resolve every host through it.
+- The target is not looked up locally when the proxy resolves it (`http`,
+  `https`, `socks4a`, `socks5h`).
+- `localhost` and IP hosts are left to cURL.
+
+## Options
+
+### Client options
+
+`new BunCurl2(options)`, or the third argument of `fetch`.
+
+| Option                  | Type                       | Default         |                                                      |
+| ----------------------- | -------------------------- | --------------- | ---------------------------------------------------- |
+| `executablePath`        | `string`                   | `curl`          | The cURL binary                                      |
+| `libcurl`               | `string \| LibcurlOptions` |                 | [libcurl backend](#libcurl-backend)                  |
+| `reuse`                 | `boolean \| ReuseOptions`  | `false`         | [Batching](#batching-with-the-binary)                |
+| `cache`                 | `CacheType`                |                 | [Cache](#cache). Not with `fetch`                    |
+| `defaultAgent`          | `string`                   | `Bun/<version>` | `User-Agent` when the request has none               |
+| `maxConcurrentRequests` | `number`                   | `250`           | Requests in flight, per client. More are rejected    |
+| `maxBodySize`           | `number`                   |                 | Megabytes. Larger responses are rejected             |
+| `compress`              | `boolean`                  | `true`          | Ask for compressed responses and decode them         |
+| `parseJSON`             | `boolean`                  | `true`          | Parse JSON responses                                 |
+| `redirectsAsUrls`       | `boolean`                  | `false`         | `redirects` holds URLs instead of responses          |
+| `tcp`                   | `{ fastOpen, noDelay }`    | both `true`     | `--tcp-fastopen`, `--tcp-nodelay`                    |
+| `transformRequest`      | `(req) => req`             |                 | Changes the options of every request, `url` included |
+
+### Request options
+
+The second argument of every method.
+
+| Option              | Type                                      | Default         |                                                                    |
+| ------------------- | ----------------------------------------- | --------------- | ------------------------------------------------------------------ |
+| `method`            | `string`                                  | `GET`           |                                                                    |
+| `headers`           | object, `Headers`, pairs                  |                 | Sent in the given order. An empty value is not sent                |
+| `body`              | see [Request](#request)                   |                 |                                                                    |
+| `follow`            | `boolean \| number`                       | `true`          | Follow redirects: 10 of them, or this many                         |
+| `maxTime`           | `number`                                  | `10`            | Seconds for the whole request                                      |
+| `connectionTimeout` | `number`                                  | `5`             | Seconds to connect                                                 |
+| `signal`            | `AbortSignal`                             |                 |                                                                    |
+| `proxy`             | `string`                                  |                 | [Proxies](#proxies)                                                |
+| `proxyReuse`        | `boolean`                                 | `true`          | `false` for rotating proxies. libcurl only                         |
+| `impersonate`       | `string`                                  |                 | [Impersonation](#impersonation)                                    |
+| `http`              | `{ version, keepAlive, keepAliveProbes }` | see below       | `version` is `1.1`, `2` or `3`                                     |
+| `http`              | `'3-only'`                                |                 | HTTP/3, fail if the server does not have it                        |
+| `tls`               | `{ insecure, versions, ciphers }`         |                 | `insecure: true` skips certificate checks. The other two are below |
+| `dns`               | `{ cache, resolve, servers, doh }`        | see [DNS](#dns) |                                                                    |
+| `cache`             | `boolean \| object`                       |                 | [Cache](#cache)                                                    |
+| `compress`          | `boolean`                                 | client's        |                                                                    |
+| `parseJSON`         | `boolean`                                 | client's        |                                                                    |
+| `sortHeaders`       | `boolean`                                 | `false`         | Send headers in a fixed order instead of the given one             |
+| `interface`         | `string`                                  |                 | `--interface`                                                      |
+| `env`               | `Record<string, string>`                  |                 | Environment of the cURL process. Not with libcurl                  |
+| `transformRequest`  | `(req) => req`, `false`                   | client's        | Replaces the client's, `false` skips it                            |
+| `transformResponse` | `(res) => res`                            |                 | Changes the response before it is returned. May be async           |
+
+`http.version` defaults to 2 for `https://` URLs if cURL supports HTTP/2,
+otherwise 1.1. `keepAlive` (seconds, or `false`) and `keepAliveProbes` only
+apply to HTTP/1.1.
+
+`tls.versions` (`TLS.Version12`, `TLS.Version13`, ... from the package) sets the
+lowest and highest TLS version, `tls.ciphers` the cipher lists as
+`{ DEFAULT, TLS13 }` for `--ciphers` and `--tls13-ciphers`. Both are left to
+cURL unless you set them.
+
+Types for all of these are exported: `GlobalInit`, `RequestInit`,
+`ResponseInit`, `LibcurlOptions`, `ReuseOptions`, `CacheType`.
+
+## Contributing
+
+Issues and pull requests are welcome.
+
+## License
+
+[WTFPL](./LICENSE)

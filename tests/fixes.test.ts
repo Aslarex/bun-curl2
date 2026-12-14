@@ -1,9 +1,15 @@
 import { afterAll, expect, spyOn, test } from 'bun:test';
 import { dns } from 'bun';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import BunCurl2, { fetch as request } from '../src';
+import BunCurl2, { TLS, fetch as request } from '../src';
 import BuildCommand from '../src/services/command';
 import TTLCache from '../src/services/cache';
 import formatProxyString from '../src/models/proxy';
@@ -15,6 +21,7 @@ type Seen = {
   bytes: number[];
   length: number;
   agent: string | null;
+  type: string | null;
 };
 
 const seen: Seen[] = [];
@@ -32,6 +39,7 @@ const server = Bun.serve({
       bytes: [...body.subarray(0, 16)],
       length: body.length,
       agent: req.headers.get('user-agent'),
+      type: req.headers.get('content-type'),
     });
 
     switch (url.pathname) {
@@ -99,6 +107,28 @@ test('a binary body arrives byte for byte', async () => {
     body: new Uint8Array([0xff, 0xfe, 0x00, 0x41, 0x80]),
   });
   expect(last().bytes).toEqual([0xff, 0xfe, 0x00, 0x41, 0x80]);
+});
+
+test('a body of bytes has no content type unless one is given', async () => {
+  const sent = async (body: any, headers?: Record<string, string>) => {
+    await client.post(`${BASE}/echo`, { body, headers });
+    return last().type;
+  };
+
+  // cURL would call these `application/x-www-form-urlencoded`.
+  expect(await sent(new Uint8Array([1, 2, 3]))).toBeNull();
+  expect(await sent(new Uint8Array([1, 2, 3]).buffer)).toBeNull();
+  expect(await sent(new Blob(['abc']))).toBeNull();
+
+  expect(
+    await sent(new Blob(['{}'], { type: 'application/json' })),
+  ).toStartWith('application/json');
+  expect(await sent(new Uint8Array([1]), { 'Content-Type': 'image/png' })).toBe(
+    'image/png',
+  );
+  // Text is still typed by what it looks like.
+  expect(await sent('a=1&b=2')).toBe('application/x-www-form-urlencoded');
+  expect(await sent({ a: 1 })).toBe('application/json');
 });
 
 test('a body larger than an argument can be sent', async () => {
@@ -284,6 +314,169 @@ test('a resolved address is pinned to the port of the URL', async () => {
     expect(
       await pin('https://e.test/', { proxy: 'socks5://1.2.3.4:1080' }),
     ).toBe('e.test:443:10.1.2.3');
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
+test('the TLS version range is only set with versions', async () => {
+  const values = ['--tls-max', '--ciphers', '--tls13-ciphers'];
+  const flags = async (tls: object) => {
+    const { cmd } = await build('https://example.test/', { tls });
+    return cmd.flatMap((arg, i) =>
+      values.includes(arg)
+        ? [arg, cmd[i + 1]]
+        : arg === '--insecure' || arg.startsWith('--tlsv')
+          ? [arg]
+          : [],
+    );
+  };
+
+  // Another option of `tls` leaves the range to cURL or the target.
+  expect(await flags({ insecure: true })).toEqual(['--insecure']);
+  expect(await flags({ ciphers: { DEFAULT: ['A', 'B'], TLS13: 'C' } })).toEqual(
+    ['--ciphers', 'A:B', '--tls13-ciphers', 'C'],
+  );
+  expect(await flags({ versions: [] })).toEqual([]);
+
+  expect(await flags({ versions: [TLS.Version13, TLS.Version12] })).toEqual([
+    '--tlsv1.2',
+    '--tls-max',
+    '1.3',
+  ]);
+  // No TLS 1.3 ciphers for a range that ends below it.
+  expect(
+    await flags({ versions: [TLS.Version12], ciphers: { TLS13: 'C' } }),
+  ).toEqual(['--tlsv1.2', '--tls-max', '1.2']);
+});
+
+test('the defaults of dns apply to each of its fields', async () => {
+  // Stands in for a cURL with c-ares: keeps its arguments, answers 200.
+  const exe = join(scratch, 'curl-args');
+  const log = `${exe}.log`;
+  writeFileSync(
+    exe,
+    [
+      '#!/bin/sh',
+      'if [ "$1" = "--version" ]; then',
+      '  echo "curl 8.15.0 (x86_64) libcurl/8.15.0 c-ares/1.34.5"',
+      '  exit 0',
+      'fi',
+      `printf '%s\\n' "$@" > "${log}"`,
+      `printf 'HTTP/1.1 200 OK\\r\\n\\r\\n'`,
+    ].join('\n'),
+  );
+  chmodSync(exe, 0o755);
+
+  const lookup = spyOn(dns, 'lookup').mockImplementation((async () => [
+    { address: '10.1.2.3', family: 4, ttl: 0 },
+  ]) as any);
+
+  try {
+    // [--dns-servers, --resolve] of a request to the host.
+    const sent = async (host: string, options?: object) => {
+      const res = await request(
+        `http://${host}/`,
+        { dns: options },
+        { executablePath: exe },
+      );
+      expect(res.status).toBe(200);
+      const cmd = readFileSync(log, 'utf8').split('\n');
+      return ['--dns-servers', '--resolve'].map((flag) => {
+        const at = cmd.indexOf(flag);
+        return at === -1 ? null : cmd[at + 1];
+      });
+    };
+    const servers = '1.1.1.1,1.0.0.1';
+
+    expect(await sent('g1.test')).toEqual([servers, 'g1.test:80:10.1.2.3']);
+    // Setting one field leaves the others at their default.
+    expect(await sent('g2.test', { servers: ['9.9.9.9'] })).toEqual([
+      '9.9.9.9',
+      'g2.test:80:10.1.2.3',
+    ]);
+    expect(await sent('g3.test', { doh: 'https://doh.test/q' })).toEqual([
+      servers,
+      'g3.test:80:10.1.2.3',
+    ]);
+    expect(await sent('g4.test', { cache: false })).toEqual([servers, null]);
+    expect(await sent('g5.test', { servers: [] })).toEqual([
+      null,
+      'g5.test:80:10.1.2.3',
+    ]);
+
+    // `resolve` does not need the cache, and is not written to it then.
+    expect(await sent('g6.test', { resolve: '10.9.9.9' })).toEqual([
+      servers,
+      'g6.test:80:10.9.9.9',
+    ]);
+    expect(
+      await sent('g7.test', { cache: false, resolve: '10.9.9.9' }),
+    ).toEqual([servers, 'g7.test:80:10.9.9.9']);
+    expect(await sent('g7.test')).toEqual([servers, 'g7.test:80:10.1.2.3']);
+
+    expect(lookup.mock.calls.map((call) => call[0])).toEqual([
+      'g1.test',
+      'g2.test',
+      'g3.test',
+      'g5.test',
+      'g7.test',
+    ]);
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
+test('the host of a proxy is resolved once and handed to cURL', async () => {
+  const lookup = spyOn(dns, 'lookup').mockImplementation((async (
+    host: string,
+  ) => {
+    await Bun.sleep(20);
+    return host === 'gw.test'
+      ? [
+          { address: '10.9.0.1', family: 4, ttl: 0 },
+          { address: '10.9.0.2', family: 4, ttl: 0 },
+        ]
+      : [{ address: '10.1.2.3', family: 4, ttl: 0 }];
+  }) as any);
+
+  try {
+    const pins = async (proxy: string, options: object = {}) => {
+      const { cmd } = await build('https://f.test/', {
+        dns: { cache: true },
+        proxy,
+        ...options,
+      });
+      return cmd.filter((_, i) => cmd[i - 1] === '--resolve');
+    };
+
+    // Requests issued together wait for the same lookup, and a host with
+    // several addresses gets its connections spread over them.
+    const burst = await Promise.all(
+      Array.from({ length: 4 }, () => pins('user:pass@gw.test:8000')),
+    );
+    expect(burst.flat().sort()).toEqual([
+      'gw.test:8000:10.9.0.1',
+      'gw.test:8000:10.9.0.1',
+      'gw.test:8000:10.9.0.2',
+      'gw.test:8000:10.9.0.2',
+    ]);
+    expect(await pins('gw.test:8000')).toEqual(['gw.test:8000:10.9.0.1']);
+    expect(lookup.mock.calls.map((call) => call[0])).toEqual(['gw.test']);
+
+    // Nothing to look up, or told not to.
+    expect(await pins('1.2.3.4:8080')).toEqual([]);
+    expect(await pins('[::1]:8080')).toEqual([]);
+    expect(await pins('localhost:8080')).toEqual([]);
+    expect(await pins('other.test:8080', { dns: { cache: false } })).toEqual(
+      [],
+    );
+
+    // A SOCKS5 proxy without remote DNS also needs the address of the target.
+    expect(await pins('socks5://gw.test:1080')).toEqual([
+      'f.test:443:10.1.2.3',
+      'gw.test:1080:10.9.0.2',
+    ]);
   } finally {
     lookup.mockRestore();
   }
